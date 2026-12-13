@@ -11,6 +11,7 @@ from typing import ClassVar
 from unittest import mock
 
 import blake3
+import fastcrc
 import pytest
 from mhl_suite.cli.toolkit import SignalExit, Signalled
 
@@ -2157,6 +2158,61 @@ class TestHashAllBlake3:
         f = make_file(tmp_path / "large.bin", data)
         expected = blake3.blake3(data).hexdigest()
         assert hash_one(f, "blake3") == expected
+
+
+# ---------------------------------------------------------------------------
+# crc32c algorithm tests
+# ---------------------------------------------------------------------------
+
+
+class TestCrc32c:
+    def test_alias_recognised_case_insensitively(self):
+        for alias in ("crc32c", "CRC32C", "Crc32c"):
+            assert triplecheck.normalise_algorithm(alias) == "crc32c"
+
+    def test_known_digest(self, tmp_path):
+        """The CRC-32C (Castagnoli) check value: "123456789" -> e3069283."""
+        f = make_file(tmp_path / "a.txt", b"123456789")
+        assert hash_one(f, "crc32c") == "e3069283"
+
+    def test_empty_file(self, tmp_path):
+        f = make_file(tmp_path / "empty.bin", b"")
+        assert hash_one(f, "crc32c") == "00000000"
+
+    def test_digest_is_eight_hex_digits_with_leading_zeros(self):
+        """A CRC with a zero top byte must keep its width, or two listings of
+        the same file could disagree on the digest's text."""
+        hasher = triplecheck.Crc32c()
+        hasher._value = 0x00ABCDEF
+        assert hasher.hexdigest() == "00abcdef"
+
+    def test_large_file_chunked_correctly(self, tmp_path):
+        """A file read in several chunks must hash identically to a direct
+        in-memory fastcrc call on the same bytes."""
+        data = bytes(range(256)) * (3 << 12)  # 3 MiB - forces multiple chunks
+        f = make_file(tmp_path / "large.bin", data)
+        assert hash_one(f, "crc32c") == f"{fastcrc.crc32.iscsi(data):08x}"
+
+    def test_updates_chain(self):
+        hasher = triplecheck.Crc32c()
+        hasher.update(b"1234")
+        hasher.update(memoryview(b"56789"))
+        assert hasher.hexdigest() == "e3069283"
+
+    def test_identical_files_match(self, file_a, file_b_identical):
+        assert run("-a", "crc32c", str(file_a), str(file_b_identical)) == 0
+
+    def test_different_files_mismatch(self, file_a, file_b_different):
+        assert run("-a", "crc32c", str(file_a), str(file_b_different)) == 1
+
+    def test_full_directory_comparison(self, tmp_path):
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        for d in (src, dest):
+            d.mkdir()
+            make_file(d / "a.txt", b"same")
+        assert run("-f", "-a", "crc32c", str(src), str(dest)) == 0
+        make_file(dest / "a.txt", b"diff")
+        assert run("-f", "-a", "crc32c", str(src), str(dest)) == 1
 
 
 class TestMolistSinglePathNotDir:

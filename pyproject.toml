@@ -12,6 +12,7 @@ keywords = [
   "blake3",
   "checksum",
   "compare",
+  "crc32c",
   "diff",
   "directory-diff",
   "hash",
@@ -39,6 +40,7 @@ classifiers = [
 ]
 dependencies = [
   "blake3>=1.0.11",
+  "fastcrc>=0.5",
   "mhl-suite>=2",
   "packaging>=26.4",
   "xxhash>=4.1",

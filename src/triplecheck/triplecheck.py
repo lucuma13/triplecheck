@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar, cast, overload
 
 import blake3
+import fastcrc
 import xxhash
 from mhl_suite import Hasher, hash_files
 from mhl_suite.classic_seal import exclude_spec
@@ -118,6 +119,7 @@ ALGORITHM_ALIASES = {
     "xxh128": "xxh128",
     "xxhash128": "xxh128",
     "blake3": "blake3",
+    "crc32c": "crc32c",
 }
 
 # Sigils and their labels, indexed by argument position.
@@ -137,7 +139,7 @@ _TSV_COLS = 2  # every molist TSV row has exactly 2 tab-separated columns
 def normalise_algorithm(algo: str) -> str:
     result = ALGORITHM_ALIASES.get(algo.lower())
     if result is None:
-        sys.exit(fail(f"'{algo}' is not a known algorithm: choose xxh64, xxh128 or blake3"))
+        sys.exit(fail(f"'{algo}' is not a known algorithm: choose xxh64, xxh128, blake3 or crc32c"))
     return result
 
 
@@ -161,6 +163,19 @@ def _nfc(s: str) -> str:
 # ---------------------------------------------------------------------------
 # File hashing
 # ---------------------------------------------------------------------------
+class Crc32c:
+    """fastcrc's CRC32C (Castagnoli) behind the Hasher protocol."""
+
+    def __init__(self) -> None:
+        self._value = 0  # the CRC of no bytes; each update chains from the last
+
+    def update(self, data: bytes | bytearray | memoryview, /) -> None:
+        self._value = fastcrc.crc32.iscsi(data, self._value)
+
+    def hexdigest(self) -> str:
+        return f"{self._value:08x}"
+
+
 # Hasher factories satisfy mhl-suite's structural Hasher protocol
 # (update/hexdigest); the cast bridges the vendors' own type stubs, exactly
 # like mhl-suite's ALGO_MAP does.
@@ -170,6 +185,7 @@ _HASHERS: dict[str, Callable[[], Hasher]] = cast(
         "xxh64": xxhash.xxh64,
         "xxh128": xxhash.xxh128,
         "blake3": blake3.blake3,
+        "crc32c": Crc32c,
     },
 )
 
@@ -923,7 +939,11 @@ def _run(argv: list[str] | None = None) -> int:
     add_exclude_arguments(p)
     p.add_argument("-f", "--full", action="store_true", help="full directory comparison: hash every file (slower)")
     p.add_argument(
-        "-a", "--algorithm", default="xxh64", metavar="[xxh64|xxh128|blake3]", help="hash algorithm (default: xxh64)"
+        "-a",
+        "--algorithm",
+        default="xxh64",
+        metavar="[xxh64|xxh128|blake3|crc32c]",
+        help="hash algorithm (default: xxh64)",
     )
     p.add_argument("-X", "--appledouble", action="store_true", help="include AppleDouble (._*) files")
     p.add_argument("--diff", action="store_true", help="classic diff-style output (2-way comparison only)")
