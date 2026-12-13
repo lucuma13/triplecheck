@@ -37,6 +37,12 @@ uv tool install triplecheck
 triplecheck --version
 ```
 
+#### Alternative (macOS only)
+
+Install with [Homebrew](https://brew.sh/): `brew install lucuma13/dit/triplecheck`
+
+
+
 ### 📖 Usage examples
 
 Compare two files:

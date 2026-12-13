@@ -33,8 +33,17 @@ lost+found
 ]
 
 ###-------------------------------------------------------------
+### Editors
+###-------------------------------------------------------------
+# Visual Studio Code (VSCode)
+.vscode/
+*.vsix
+*.code-workspace
+
+###-------------------------------------------------------------
 ### Claude
 ###-------------------------------------------------------------
+.agents
 .claude
 CLAUDE.md
 CLAUDE.local.md
@@ -148,11 +157,6 @@ venv.bak/
 .mypy_cache/
 .dmypy.json
 dmypy.json
-
-# Visual Studio Code (VSCode)
-.vscode/
-*.vsix
-*.code-workspace
 
 # Ruff stuff:
 .ruff_cache/
