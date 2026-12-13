@@ -47,7 +47,7 @@ import sys
 import unicodedata
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 import blake3
 import fastcrc
@@ -65,6 +65,7 @@ from mhl_suite.cli.toolkit import (
     log_warning,
 )
 from mhl_suite.osutils import supports_color, unreadable_message
+from mhl_suite.sorting import sort_key
 
 from triplecheck.update_checker import run_with_update_check
 
@@ -530,10 +531,30 @@ def render_diff(a: Listing, b: Listing) -> int:
     diffs = list(diff_sorted(a, b))
     if not diffs:
         return 0
+    diffs.sort(key=lambda diff: _display_order(diff[1][1]))  # stable: a path's '<' stays ahead of its '>'
     write = sys.stdout.write
     for sign, tup in diffs:
         write(f"{sign} {tup[1]}\n")
     return 1
+
+
+# ---------------------------------------------------------------------------
+# Order of what is shown and saved
+# ---------------------------------------------------------------------------
+def _display_order(path: str) -> tuple[Any, ...]:
+    """
+    Where a differing path goes in the output: sorted order (at every level
+    directories first, each followed by its whole subtree; digit runs
+    numerically, so take2 comes before take10; names by Unicode collation).
+
+    Only what is printed or saved is ordered this way, once, on its way out.
+    In memory the listings stay in code-point order, which the merges walk:
+    that order is free to build, and this key costs tens of microseconds a
+    path - nothing for the differences of a comparison, seconds for a saved
+    listing of a large tree.
+    """
+    posix = path if os.sep == "/" else path.replace(os.sep, "/")
+    return sort_key(posix, is_dir=posix.endswith("/"))  # a trailing '/' marks an empty directory
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +619,8 @@ def _write_listing(name: str, listing: Listing, full: bool, ignore: bool) -> Non
     try:
         with out.open("w", encoding="utf-8") as f:
             f.write(f"{col_header}\t{path_header}\n")
-            f.writelines(f"{tup[0]}\t{_nfc(str(tup[1])).replace(os.sep, '/')}\n" for tup in listing)
+            ordered = sorted(listing, key=lambda tup: _display_order(tup[1]))
+            f.writelines(f"{tup[0]}\t{_nfc(str(tup[1])).replace(os.sep, '/')}\n" for tup in ordered)
         print(f"Listing saved to {out}")
     except OSError as e:
         sys.exit(fail(f"'{out}' cannot be written: {e.strerror or e}"))
@@ -667,7 +689,8 @@ def _print_ident_dupes_note(all_ident: list[list[str]]) -> None:
 
 def _print_groups(groups: Sequence[Group]) -> None:
     write = sys.stdout.write
-    for i, group in enumerate(groups):
+    ordered = sorted(groups, key=lambda group: _display_order(next(e[1] for e in group if e is not None)))
+    for i, group in enumerate(ordered):
         write(render_group(group) + "\n")
         if i < len(groups) - 1:
             write("\n")

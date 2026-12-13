@@ -2163,6 +2163,104 @@ class TestHashAllBlake3:
 
 
 # ---------------------------------------------------------------------------
+# Order of what is shown and saved
+# ---------------------------------------------------------------------------
+
+
+class TestDisplayOrder:
+    """
+    Differences and saved listings come out in the preferred order:
+    directories ahead of files at every level, digit runs numerically, names
+    by Unicode collation. In memory the listings and their merge keep
+    code-point order.
+    """
+
+    # Only in src, created in an order that is neither code-point nor the expected one.
+    NAMES = ("take10.mov", "Zulu.txt", "take2.mov", "alpha.txt", "sub/deep/x.mov", "sub/b.mov", "\u00e9cole.txt")
+    EXPECTED = ("sub/deep/x.mov", "sub/b.mov", "alpha.txt", "\u00e9cole.txt", "take2.mov", "take10.mov", "Zulu.txt")
+
+    @pytest.fixture
+    def trees(self, tmp_path):
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        dest.mkdir()
+        for name in self.NAMES:
+            (src / name).parent.mkdir(parents=True, exist_ok=True)
+            make_file(src / name, b"x")
+        make_file(src / "same.txt", b"same")
+        make_file(dest / "same.txt", b"same")
+        return src, dest
+
+    @staticmethod
+    def shown(out: str, sigil: str) -> list[str]:
+        """The paths on the lines of one side, in the order printed."""
+        native = [line.rsplit(" ", 1)[-1] for line in out.splitlines() if line.startswith(f"{sigil} ")]
+        return [path.replace(os.sep, "/") for path in native]
+
+    def test_code_point_order_is_not_the_expected_one(self):
+        """Guards the fixture: were the two orders equal, the tests below would prove nothing."""
+        assert sorted(self.NAMES) != list(self.EXPECTED)
+
+    def test_triads_follow_the_preferred_order(self, trees, capsys):
+        src, dest = trees
+        assert run(str(src), str(dest)) == 1
+        assert self.shown(capsys.readouterr().out, "< ") == list(self.EXPECTED)
+
+    def test_diff_mode_follows_the_preferred_order(self, trees, capsys):
+        src, dest = trees
+        assert run("--diff", str(src), str(dest)) == 1
+        assert self.shown(capsys.readouterr().out, "<") == list(self.EXPECTED)
+
+    def test_diff_mode_keeps_each_pair_together(self, tmp_path, capsys):
+        """A file that differs shows as its '<' line then its '>' line, pairs in the preferred order."""
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        for root, size in ((src, 1), (dest, 2)):
+            root.mkdir()
+            for name in ("take10.mov", "take2.mov"):
+                make_file(root / name, b"x" * size)
+        assert run("--diff", str(src), str(dest)) == 1
+        assert capsys.readouterr().out.splitlines() == ["< take2.mov", "> take2.mov", "< take10.mov", "> take10.mov"]
+
+    def test_empty_directory_sorts_as_a_directory(self, tmp_path, capsys):
+        """An empty directory's marker ranks with the directories, ahead of its sibling files."""
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        dest.mkdir()
+        (src / "zz_empty").mkdir(parents=True)
+        make_file(src / "aa.txt", b"x")
+        assert run(str(src), str(dest)) == 1
+        assert self.shown(capsys.readouterr().out, "< ") == ["zz_empty/", "aa.txt"]
+
+    def test_native_separators_are_understood(self, monkeypatch):
+        """On Windows the listings carry backslashes; the key is taken from the POSIX form."""
+        monkeypatch.setattr(os, "sep", "\\")
+        assert triplecheck._display_order("sub\\b.mov")[0] == triplecheck.sort_key("sub/b.mov")[0]
+        assert triplecheck._display_order("sub\\empty/")[0] == triplecheck.sort_key("sub/empty", is_dir=True)[0]
+
+    def test_saved_listing_follows_the_preferred_order(self, trees, chdir):
+        src, _dest = trees
+        assert run("--molist", str(src)) == 0
+        rows = (chdir / "molist_src.tsv").read_text(encoding="utf-8").splitlines()
+        assert rows[0] == "size\tfilepath"
+        saved = [row.split("\t")[1] for row in rows[1:]]
+        assert [path for path in saved if path != "same.txt"] == list(self.EXPECTED)
+        assert saved.index("same.txt") == saved.index("\u00e9cole.txt") + 1  # among the files, by name
+
+    def test_saved_listings_compare_as_the_trees_do(self, trees, chdir, capsys):
+        """The order a listing is saved in is for the reader: loading sorts it again for the merge."""
+        src, dest = trees
+        assert run("--molist", str(src), str(dest)) == 0
+        capsys.readouterr()
+        assert run("--mocompare", str(chdir / "molist_src.tsv"), str(chdir / "molist_dest.tsv")) == 1
+        assert self.shown(capsys.readouterr().out, "< ") == list(self.EXPECTED)
+
+    def test_listings_stay_in_code_point_order(self, trees):
+        """The merge depends on it: only the output is reordered."""
+        src, _dest = trees
+        listing, _ident, _conflict = triplecheck.list_metadata(str(src), ignore=False, appledouble=False)
+        paths = [path for _size, path in listing]
+        assert paths == sorted(paths)
+
+
+# ---------------------------------------------------------------------------
 # crc32c algorithm tests
 # ---------------------------------------------------------------------------
 
