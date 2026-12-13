@@ -51,10 +51,13 @@ UPGRADE_COMMAND = f"uv tool upgrade {PACKAGE}"
 
 @pytest.fixture
 def enabled_env(monkeypatch):
-    """Make the notifier believe it's an interactive, non-CI run."""
+    """Make the notifier believe it's an interactive, non-CI run, on a stderr
+    that takes no colour - whatever NO_COLOR / FORCE_COLOR the host has set.
+    The colour tests stub the decision the other way themselves."""
     for var in OPT_OUT_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(update_checker, "_stderr_is_interactive", lambda: True)
+    monkeypatch.setattr(update_checker, "_stderr_supports_color", lambda: False)
 
 
 class FakeResponse(io.BytesIO):
@@ -470,6 +473,8 @@ def test_stderr_is_interactive_false_when_isatty_raises(monkeypatch):
 
 
 def test_stderr_supports_color_false_when_isatty_raises(monkeypatch):
+    for var in ("NO_COLOR", "FORCE_COLOR"):  # both answer before the stream is asked
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(update_checker.sys, "stderr", _BoomStderr())
     assert update_checker._stderr_supports_color() is False
 

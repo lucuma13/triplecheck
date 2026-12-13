@@ -1037,6 +1037,8 @@ class TestCLI:
             raise exc
 
         monkeypatch.setattr(triplecheck, "_run", _raise)
+        # The word is plain here whatever NO_COLOR / FORCE_COLOR the host has set.
+        monkeypatch.setattr("mhl_suite.cli.toolkit.supports_color", lambda stream: False)
         assert triplecheck.main([str(src), str(dest)]) == code
         assert capsys.readouterr().err == f"{word}\n"
 
@@ -3700,31 +3702,45 @@ class TestDirSetOSErrors:
 
 class TestColourise:
     """
-    _colourise wraps lines in ANSI codes when stdout is a TTY.
-    We patch sys.stdout.isatty to exercise the colour branches.
+    _colourise wraps lines in ANSI codes when supports_color approves of stdout.
+    The decision itself (TTY, NO_COLOR / FORCE_COLOR, the Windows console mode)
+    is mhl-suite's and tested there, so it is stubbed here: patching only
+    sys.stdout.isatty leaves the answer to the host, and a Windows runner with
+    no console attached says no.
     """
 
-    def test_absent_symbol_red_when_tty(self):
-        with mock.patch.object(sys.stdout, "isatty", return_value=True):
-            result = triplecheck._colourise("some line", "∄")
-        assert triplecheck.RED in result
-        assert triplecheck.RESET in result
-        assert "some line" in result
+    @pytest.fixture
+    def colour(self, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: True)
 
-    def test_mismatch_symbol_orange_when_tty(self):
-        with mock.patch.object(sys.stdout, "isatty", return_value=True):
-            result = triplecheck._colourise("some line", "≠")
-        assert triplecheck.ORANGE in result
-        assert triplecheck.RESET in result
+    @pytest.fixture
+    def no_colour(self, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
 
-    def test_other_symbol_unchanged_when_tty(self):
-        with mock.patch.object(sys.stdout, "isatty", return_value=True):
-            result = triplecheck._colourise("some line", "=")
-        assert result == "some line"
+    @pytest.mark.usefixtures("colour")
+    def test_absent_symbol_red(self):
+        result = triplecheck._colourise("some line", "∄")
+        assert result == f"{triplecheck.RED}some line{triplecheck.RESET}"
 
-    def test_no_colour_when_not_tty(self):
+    @pytest.mark.usefixtures("colour")
+    def test_mismatch_symbol_orange(self):
+        result = triplecheck._colourise("some line", "≠")
+        assert result == f"{triplecheck.ORANGE}some line{triplecheck.RESET}"
+
+    @pytest.mark.usefixtures("colour")
+    def test_other_symbol_unchanged(self):
+        assert triplecheck._colourise("some line", "=") == "some line"
+
+    @pytest.mark.usefixtures("no_colour")
+    def test_no_colour_when_stdout_does_not_take_it(self):
         assert triplecheck._colourise("some line", "∄") == "some line"
         assert triplecheck._colourise("some line", "≠") == "some line"
+
+    def test_asks_about_stdout(self, monkeypatch):
+        asked = []
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: asked.append(stream) or False)
+        triplecheck._colourise("some line", "∄")
+        assert asked == [sys.stdout]
 
 
 # ---------------------------------------------------------------------------
