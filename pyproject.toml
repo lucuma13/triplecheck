@@ -106,3 +106,6 @@ lint.per-file-ignores."tests/*.py" = [
 
 [tool.pytest]
 ini_options.addopts = "--strict-markers --cov=src --cov-branch --cov-report=term-missing --cov-report=xml"
+
+[tool.triplecheck]
+homebrew.dependencies = [ "rust:build" ]
