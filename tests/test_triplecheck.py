@@ -7,6 +7,7 @@ import string
 import sys
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
@@ -2160,6 +2161,188 @@ class TestHashAllBlake3:
         f = make_file(tmp_path / "large.bin", data)
         expected = blake3.blake3(data).hexdigest()
         assert hash_one(f, "blake3") == expected
+
+
+# ---------------------------------------------------------------------------
+# Names that are one name once normalised, side by side in one directory
+# ---------------------------------------------------------------------------
+
+
+class _FakeEntry:
+    """A directory entry macOS cannot produce: just what the walkers ask of os.DirEntry."""
+
+    def __init__(self, parent: str, name: str, size: int = 0, is_dir: bool = False):
+        self.name, self.path, self._size, self._is_dir = name, os.path.join(parent, name), size, is_dir
+
+    def is_dir(self, follow_symlinks=True):
+        return self._is_dir
+
+    def is_file(self, follow_symlinks=True):
+        return not self._is_dir
+
+    def stat(self, follow_symlinks=True):
+        return SimpleNamespace(st_size=self._size)
+
+
+class _FakeScan(list):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestEquivalentNames:
+    """
+    A normalisation-sensitive volume (exFAT, ext4, NTFS) can hold "rosé.txt"
+    composed and decomposed in one directory. Both become the same listing
+    path, so pairing them with a copy would fall to the order each directory
+    is read in: an identical copy could differ, a copy with the two contents
+    swapped could match. The run stops instead, before listing or hashing.
+
+    macOS folds the two forms into one file on every filesystem it mounts, so
+    the directory is simulated: os.scandir answers for it with entries no Mac
+    can create.
+    """
+
+    NFC = "ros\u00e9.txt"
+    NFD = "rose\u0301.txt"
+
+    @pytest.fixture
+    def volume(self, tmp_path, monkeypatch):
+        """Returns a function planting fake entries in a real directory: plant(dir, (name, size), ...)."""
+        planted: dict[str, list[_FakeEntry]] = {}
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            fakes = planted.get(os.path.realpath(path))
+            if fakes is None:
+                return real_scandir(path)
+            with real_scandir(path) as it:
+                return _FakeScan([*it, *(_FakeEntry(str(path), e.name, e._size, e._is_dir) for e in fakes)])
+
+        monkeypatch.setattr(os, "scandir", scandir)
+
+        def plant(directory: Path, *entries: tuple[str, int], is_dir: bool = False) -> Path:
+            directory.mkdir(parents=True, exist_ok=True)
+            planted[os.path.realpath(directory)] = [_FakeEntry(str(directory), n, s, is_dir) for n, s in entries]
+            return directory
+
+        return plant
+
+    @pytest.fixture
+    def twins(self, volume, tmp_path):
+        """src holds both forms; dest is an ordinary directory."""
+        src = volume(tmp_path / "src", (self.NFC, 3), (self.NFD, 5))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        make_file(dest / "other.txt", b"x")
+        return src, dest
+
+    def test_the_two_forms_are_one_name_only_once_normalised(self):
+        """Guards the fixture."""
+        assert self.NFC != self.NFD
+        assert triplecheck._nfc(self.NFC) == triplecheck._nfc(self.NFD)
+
+    def test_comparison_stops_and_names_both_forms(self, twins, capsys):
+        src, dest = twins
+        assert run(str(src), str(dest)) == 2
+        out, err = capsys.readouterr()
+        assert "2 names in source are the same name once normalised" in err
+        assert repr(self.NFC.encode()) in err
+        assert repr(self.NFD.encode()) in err
+        assert "Comparison not run" in out
+        assert "match" not in out.lower()
+
+    def test_the_tree_is_named_by_its_position(self, twins, capsys):
+        src, dest = twins
+        assert run(str(dest), str(src)) == 2
+        assert "2 names in dest1 are the same name once normalised" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flags", [["-f"], ["-i"], ["--diff"], ["-f", "-i"]])
+    def test_every_mode_stops_before_reading_a_file(self, twins, monkeypatch, flags):
+        src, dest = twins
+
+        def never(*_args, **_kwargs):
+            raise AssertionError("hashed a tree that should have been refused")
+
+        monkeypatch.setattr(triplecheck, "_hash_all", never)
+        assert run(*flags, str(src), str(dest)) == 2
+
+    def test_identical_twins_in_both_trees_still_stop(self, volume, tmp_path):
+        """Even a faithful copy: which twin is which cannot be established from the names."""
+        src = volume(tmp_path / "src", (self.NFC, 3), (self.NFD, 5))
+        dest = volume(tmp_path / "dest", (self.NFD, 5), (self.NFC, 3))
+        assert run(str(src), str(dest)) == 2
+
+    def test_twins_in_a_subdirectory_are_reported_with_their_path(self, volume, tmp_path, capsys):
+        src = tmp_path / "src"
+        volume(src / "reel" / "clips", (self.NFC, 3), (self.NFD, 5))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run(str(src), str(dest)) == 2
+        assert os.path.join("reel", "clips", self.NFD) in capsys.readouterr().err
+
+    def test_equivalent_directory_names_stop_too(self, volume, tmp_path, capsys):
+        src = volume(tmp_path / "src", ("ros\u00e9", 0), ("rose\u0301", 0), is_dir=True)
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run(str(src), str(dest)) == 2
+        assert "2 names in source are the same name once normalised" in capsys.readouterr().err
+
+    def test_one_name_listed_twice_stops_too(self, volume, tmp_path):
+        """A damaged directory can list one name twice; the listing would be just as ambiguous."""
+        src = volume(tmp_path / "src", ("clip.mov", 3), ("clip.mov", 5))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run(str(src), str(dest)) == 2
+
+    def test_excluded_twins_do_not_stop_the_run(self, twins):
+        """Names the listing leaves out cannot collide in it."""
+        src, dest = twins
+        make_file(src / "other.txt", b"x")
+        assert run("-e", "ros*", str(src), str(dest)) == 0
+
+    def test_appledouble_twins_only_count_when_listed(self, volume, tmp_path):
+        src = volume(tmp_path / "src", ("._" + self.NFC, 3), ("._" + self.NFD, 5))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run(str(src), str(dest)) == 0
+        assert run("-X", str(src), str(dest)) == 2
+
+    def test_the_same_name_in_different_trees_is_not_a_collision(self, volume, tmp_path):
+        """The case normalising is for: one form on each volume."""
+        src = volume(tmp_path / "src", (self.NFC, 3))
+        dest = volume(tmp_path / "dest", (self.NFD, 3))
+        assert run(str(src), str(dest)) == 0
+
+    @pytest.mark.parametrize("flags", [[], ["-f"]])
+    def test_molist_saves_nothing(self, twins, chdir, capsys, monkeypatch, flags):
+        src, dest = twins
+        monkeypatch.setattr(triplecheck, "_hash_all", lambda *_a, **_k: pytest.fail("hashed a refused tree"))
+        assert run("--molist", *flags, str(src)) == 2
+        assert run("--molist", *flags, str(dest), str(src)) == 2
+        out, err = capsys.readouterr()
+        assert "2 names in src are the same name once normalised" in err
+        assert "No listings saved" in out
+        assert list(chdir.iterdir()) == []
+
+    def test_survey_reports_the_names_as_the_directory_spells_them(self, twins):
+        src, _dest = twins
+        dirs, equivalent = triplecheck._survey(str(src), appledouble=False)
+        assert dirs == set()
+        assert [sorted(group) for group in equivalent] == [sorted([self.NFC, self.NFD])]
+
+    def test_saved_listing_naming_a_path_twice_is_refused(self, tmp_path, chdir, capsys):
+        """A listing saved from such a directory by an earlier version: its rows cannot be paired."""
+        a = chdir / "molist_a.tsv"
+        a.write_text(f"size\tfilepath\n3\t{self.NFC}\n5\t{self.NFD}\n", encoding="utf-8")
+        b = chdir / "molist_b.tsv"
+        b.write_text(f"size\tfilepath\n3\t{self.NFC}\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            run("--mocompare", str(a), str(b))
+        assert exc.value.code == 2
+        assert f"lists '{self.NFC}' more than once" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

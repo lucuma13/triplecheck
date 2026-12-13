@@ -42,6 +42,7 @@ triplecheck --diff "path/to/src" "path/to/dst" | grep "<"
 
 import argparse
 import importlib.metadata
+import itertools
 import os
 import sys
 import unicodedata
@@ -333,25 +334,50 @@ def walk_tree_with_empty_dirs(
 # ---------------------------------------------------------------------------
 # Building sorted listings of a directory
 # ---------------------------------------------------------------------------
-def _dir_set(root: str, exclude: "PathSpec | None" = None) -> set[str]:
+def _survey(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -> tuple[set[str], list[list[str]]]:
     """
-    Return the set of relative paths (with trailing '/') for every
-    non-excluded subdirectory under `root`.  Used to suppress empty-dir
-    markers that exist in at least one other tree.
+    One pass over the directories under `root`, ahead of any listing or
+    hashing. Returns (dirs, equivalent_names).
+
+    dirs: the relative path (with trailing '/') of every non-excluded
+    subdirectory, used to suppress empty-dir markers that exist in at least
+    one other tree.
+
+    equivalent_names: every group of listed siblings whose names are one name
+    once normalised - "rosé.txt" stored composed and decomposed side by side,
+    as a normalisation-sensitive filesystem (exFAT, ext4, NTFS) allows, or one
+    name a damaged directory lists twice. Each is given as its relative path
+    exactly as the directory spells it. Both members become the same listing
+    path, so which is compared with which would fall to the order the
+    directory happens to be read in; callers refuse to go on.
     """
     root_len = _rel_start(root)
     dirs: set[str] = set()
+    equivalent_names: list[list[str]] = []
     stack = [root]
     while stack:
         current = stack.pop()
         entries = _scandir_safe(current)
         if entries is None:
             continue
+        by_identity: dict[str, list[os.DirEntry[str]]] = {}
         for entry in entries:
+            by_identity.setdefault(_nfc(entry.name), []).append(entry)
             if _classify_entry(entry, _posix_rel(entry.path, root_len), True, exclude) == "dir":
                 dirs.add(_nfc(entry.path[root_len:]) + "/")
                 stack.append(entry.path)
-    return dirs
+        for same in by_identity.values():
+            if len(same) > 1:
+                rels = [(e, _posix_rel(e.path, root_len)) for e in same]
+                listed = [e for e, rel in rels if _classify_entry(e, rel, appledouble, exclude) is not None]
+                if len(listed) > 1:
+                    equivalent_names.append([e.path[root_len:] for e in listed])
+    return dirs, equivalent_names
+
+
+def _dir_set(root: str, exclude: "PathSpec | None" = None) -> set[str]:
+    """The directories of `root` alone (see _survey)."""
+    return _survey(root, True, exclude)[0]
 
 
 def _detect_duplicates(seen: Mapping[str, list[V]]) -> tuple[list[str], list[str]]:
@@ -669,6 +695,23 @@ def _print_dupe_warnings(
         log_warning(f"  👯 Duplicate files in {label} (identical): {names}")
 
 
+def _refuse_equivalent_names(found: Sequence[tuple[str, list[list[str]]]], verdict: str) -> bool:
+    """
+    Report the names _survey found to be one name once normalised, each with
+    its bytes (the forms look identical on screen), under the label of the
+    tree they are in. Returns True when there were any: the caller stops.
+    """
+    for label, groups in found:
+        for group in groups:
+            log_warning(f"  ⚠️  {len(group)} names in {label} are the same name once normalised:")
+            for rel in group:
+                log_warning(f"        {rel}  ({os.fsencode(rel)!r})")
+    if not any(groups for _label, groups in found):
+        return False
+    print(f"\n🛑 {verdict}: names that differ only in their Unicode form cannot be told apart. Rename one of each.\n")
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Shared result rendering
 # ---------------------------------------------------------------------------
@@ -776,7 +819,13 @@ def cmd_compare_dirs(paths: list[Path], args: argparse.Namespace) -> int:
 
     # Pre-compute dir sets for each root so each listing can suppress
     # empty-dir markers for directories that exist in any other tree.
-    dir_sets = [_dir_set(str(p), exclude) for p in paths]
+    surveys = [_survey(str(p), args.appledouble, exclude) for p in paths]
+    dir_sets = [dirs for dirs, _equivalent in surveys]
+    labels = [p.name for p in paths] if args.molist else LABELS
+    verdict = "No listings saved" if args.molist else "Comparison not run"
+    found = [(label, equivalent) for label, (_dirs, equivalent) in zip(labels, surveys, strict=False)]
+    if _refuse_equivalent_names(found, verdict):
+        return 2
 
     listings: list[Listing] = []
     all_ident: list[list[str]] = []
@@ -849,6 +898,11 @@ def _load_molist(path: Path) -> tuple[Listing, bool]:
     except OSError as e:
         sys.exit(fail(unreadable_message(path, e)))
     rows.sort(key=lambda e: e[1])
+    for (_value, earlier), (_value2, later) in itertools.pairwise(rows):
+        if earlier == later:
+            # A listing saved from names equivalent once normalised (see
+            # _survey), before those were refused: its rows cannot be paired.
+            sys.exit(fail(f"'{path}' lists '{later}' more than once"))
     if is_hash:
         return rows, True
     return [(int(v), p) for v, p in rows], False
@@ -932,6 +986,9 @@ def _molist_single(path_str: str, args: argparse.Namespace) -> int:
     if not p_resolved.is_dir():
         sys.exit(fail("--molist requires directory paths"))
     exclude = _exclude_matcher(args)
+    _dirs, equivalent = _survey(str(p_resolved), args.appledouble, exclude)
+    if _refuse_equivalent_names([(p_resolved.name, equivalent)], "No listings saved"):
+        return 2
     if args.full:
         lst, ident, conflict = list_full(str(p_resolved), args.algorithm, args.appledouble, args.ignore, exclude)
     else:
