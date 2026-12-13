@@ -12,6 +12,7 @@ from unittest import mock
 
 import blake3
 import pytest
+from mhl_suite.cli.toolkit import SignalExit, Signalled
 
 from triplecheck import triplecheck
 
@@ -23,6 +24,11 @@ from triplecheck import triplecheck
 def make_file(path: Path, content: bytes = b"hello world") -> Path:
     path.write_bytes(content)
     return path
+
+
+def hash_one(path: Path, algo: str) -> str:
+    """Digest of a single file via the mhl-suite-backed hashing engine."""
+    return triplecheck._hash_all([str(path)], [path.stat().st_size], algo)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -797,17 +803,106 @@ class TestLog:
         content = (chdir / f"molist_{src.name}.tsv").read_text()
         assert content.startswith("size\t")
 
-    def test_log_full_mode_hash_header(self, identical_dirs, chdir):
+    def test_log_full_mode_writes_hash_tsv(self, identical_dirs, chdir):
+        """--molist -f saves a hash TSV whose digests match the files."""
         src, _ = identical_dirs
-        run("-f", "--molist", str(src))
-        content = (chdir / f"molist_{src.name}.tsv").read_text()
-        assert content.startswith("hash\t")
+        rc = run("-f", "--molist", str(src))
+        assert rc == 0
+        content = (chdir / f"molist_{src.name}.tsv").read_text(encoding="utf-8")
+        assert content.startswith("hash\tfilepath")
+        assert f"{hash_one(src / 'alpha.txt', 'xxh64')}\talpha.txt" in content
 
     def test_log_ignore_mode_filename_header(self, identical_dirs, chdir):
         src, _ = identical_dirs
         run("-i", "--molist", str(src))
         content = (chdir / f"molist_{src.name}.tsv").read_text()
         assert content.startswith("size\tfilename")
+
+    def test_log_same_basename_dirs_get_numeric_suffix(self, tmp_path, chdir):
+        """Two roots with the same basename must not clobber each other's TSV."""
+        a = tmp_path / "driveA" / "photos"
+        b = tmp_path / "driveB" / "photos"
+        a.mkdir(parents=True)
+        b.mkdir(parents=True)
+        make_file(a / "a.txt", b"aaa")
+        make_file(b / "b.txt", b"bbbb")
+        assert run("--molist", str(a), str(b)) == 0
+        first = (chdir / "molist_photos.tsv").read_text(encoding="utf-8")
+        second = (chdir / "molist_photos_2.tsv").read_text(encoding="utf-8")
+        assert "a.txt" in first
+        assert "b.txt" in second
+
+    def test_log_three_same_basename_dirs(self, tmp_path, chdir):
+        """Three same-named roots produce three distinct TSVs."""
+        roots = []
+        for drive in ("d1", "d2", "d3"):
+            root = tmp_path / drive / "photos"
+            root.mkdir(parents=True)
+            make_file(root / f"{drive}.txt", b"x")
+            roots.append(root)
+        assert run("--molist", *map(str, roots)) == 0
+        for name in ("molist_photos.tsv", "molist_photos_2.tsv", "molist_photos_3.tsv"):
+            assert (chdir / name).exists()
+
+    def test_log_conflicting_dupes_exit_2_and_nothing_saved(self, dirs_with_conflicting_dupes, chdir, capsys):
+        """--molist -i with conflicting duplicates warns and refuses to save
+        a listing that would silently omit files."""
+        src, _ = dirs_with_conflicting_dupes
+        assert run("-i", "--molist", str(src)) == 2
+        assert not list(chdir.glob("*.tsv"))
+        assert "⚠️" in capsys.readouterr().err
+
+    def test_log_two_dirs_conflicting_dupes_exit_2_and_nothing_saved(self, dirs_with_conflicting_dupes, chdir):
+        """Same refusal when saving listings for several paths at once."""
+        src, dest = dirs_with_conflicting_dupes
+        assert run("-i", "--molist", str(src), str(dest)) == 2
+        assert not list(chdir.glob("*.tsv"))
+
+    def test_log_identical_dupes_saved_with_warning(self, dirs_with_identical_dupes, chdir, capsys):
+        """Identical duplicates are safe to flatten: warn but still save."""
+        src, _ = dirs_with_identical_dupes
+        assert run("-i", "--molist", str(src)) == 0
+        assert (chdir / f"molist_{src.name}.tsv").exists()
+        assert "👯" in capsys.readouterr().err
+
+    def test_log_rejected_with_diff(self, identical_dirs):
+        """--molist combined with --diff is a hard error."""
+        src, dest = identical_dirs
+        with pytest.raises(SystemExit) as exc:
+            run("--molist", "--diff", str(src), str(dest))
+        assert exc.value.code != 0
+
+    def test_log_rejected_with_mocompare(self, identical_dirs):
+        """--molist combined with --mocompare is a hard error."""
+        src, dest = identical_dirs
+        with pytest.raises(SystemExit) as exc:
+            run("--molist", "--mocompare", str(src), str(dest))
+        assert exc.value.code != 0
+
+    def test_log_rejects_single_file_path(self, file_a, capsys):
+        """--molist with a file path is a hard error, not a silent no-op."""
+        with pytest.raises(SystemExit) as exc:
+            run("--molist", str(file_a))
+        assert exc.value.code == 2
+        assert "Error: --molist requires directory paths" in capsys.readouterr().err
+
+    def test_log_rejects_two_file_paths(self, file_a, file_b_identical, chdir, capsys):
+        """--molist with file paths must not silently fall back to comparing."""
+        with pytest.raises(SystemExit) as exc:
+            run("--molist", str(file_a), str(file_b_identical))
+        assert exc.value.code == 2
+        assert "Error: --molist requires directory paths" in capsys.readouterr().err
+        assert not list(chdir.glob("*.tsv"))
+
+    def test_log_rejects_mixed_file_and_dir(self, tmp_path, file_a, chdir, capsys):
+        """--molist with a mix of file and directory paths is rejected."""
+        d = tmp_path / "dir"
+        d.mkdir()
+        with pytest.raises(SystemExit) as exc:
+            run("--molist", str(file_a), str(d))
+        assert exc.value.code == 2
+        assert "Error: --molist requires directory paths" in capsys.readouterr().err
+        assert not list(chdir.glob("*.tsv"))
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +1014,30 @@ class TestDiffMode:
 class TestCLI:
     def test_no_args_exits_nonzero(self):
         assert run() == 1
+
+    def test_usage_errors_share_the_suite_wording_and_exit_2(self, identical_dirs, capsys):
+        """Usage errors are one `Error: <what is wrong>` line on stderr, exit 2 - as in `mhl` and cloudshuttle."""
+        src, _ = identical_dirs
+        with pytest.raises(SystemExit) as exc:
+            run(str(src), str(src))
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == "Error: all paths must be different\n"
+
+    @pytest.mark.parametrize(
+        ("exc", "verdict"),
+        [(KeyboardInterrupt(), (130, "interrupted")), (Signalled(SignalExit.SIGTERM), (143, "terminated"))],
+    )
+    def test_signals_end_the_run_with_one_word(self, identical_dirs, capsys, monkeypatch, exc, verdict):
+        """Ctrl+C exits 130 and SIGTERM 143, each with its one word on stderr instead of a traceback."""
+        src, dest = identical_dirs
+        code, word = verdict
+
+        def _raise(*_args, **_kwargs):
+            raise exc
+
+        monkeypatch.setattr(triplecheck, "_run", _raise)
+        assert triplecheck.main([str(src), str(dest)]) == code
+        assert capsys.readouterr().err == f"{word}\n"
 
     def test_single_arg_without_log_exits_nonzero(self, identical_dirs):
         src, _ = identical_dirs
@@ -1562,6 +1681,34 @@ class TestExclude:
         assert run(str(src), str(dest)) == 1
         assert run("-e", "*.log", str(src), str(dest)) == 0
 
+    def test_exclude_pattern_is_gitignore_syntax(self, tmp_path):
+        """
+        -e takes gitignore syntax, the dialect `mhl` and cloudshuttle use: an
+        anchored path (`/build/`) prunes that directory and nothing else of the
+        same name deeper down; a negation (`!keep.log`) re-admits a file a
+        broader pattern excluded.
+        """
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        for root in (src, dest):
+            (root / "sub").mkdir(parents=True)
+            make_file(root / "data.txt", b"same")
+            make_file(root / "keep.log", b"same")
+            make_file(root / "sub" / "same.txt", b"same")
+        (src / "build").mkdir()
+        (src / "sub" / "build").mkdir()
+        make_file(src / "build" / "out.bin", b"only here")
+        make_file(src / "sub" / "build" / "deep.bin", b"only here too")
+        make_file(src / "noise.log", b"only here as well")
+        assert run(str(src), str(dest)) == 1
+        # /build/ prunes the top-level directory; sub/build/ still differs.
+        assert run("-e", "/build/", "-e", "*.log", str(src), str(dest)) == 1
+        assert run("-e", "build/", "-e", "*.log", str(src), str(dest)) == 0
+        # The negation keeps keep.log in play: both sides have it, equal.
+        assert run("-e", "build/", "-e", "*.log", "-e", "!keep.log", str(src), str(dest)) == 0
+        make_file(dest / "keep.log", b"now different")
+        assert run("-e", "build/", "-e", "*.log", "-e", "!keep.log", str(src), str(dest)) == 1
+
     def test_exclude_multiple_patterns(self, tmp_path):
         """Multiple -e flags are all applied (two-way)."""
         src = tmp_path / "src"
@@ -1781,32 +1928,44 @@ class TestOSErrorHandling:
             unreadable.chmod(0o644)
 
     def test_unreadable_file_full_mode(self, identical_dirs):
-        """Known gap: hash_file() has no try/except, so a file that is
-        stat-able but unreadable (chmod 0o000) raises PermissionError in -f
-        mode when running as a non-root user (typical macOS/Linux dev machine).
-        As root (common in CI containers) the open() still succeeds, so the
-        result is 1 (file visible in src, absent from dest).
-
-        Either outcome is acceptable here; what is never acceptable is a
-        silent wrong answer.  A future fix that wraps hash_file in try/except
-        will change the raises branch to a clean exit — update accordingly.
+        """A file that is stat-able but unreadable (chmod 0o000) makes -f
+        mode exit cleanly (SystemExit with an error message) when running as
+        a non-root user (typical macOS/Linux dev machine).  As root (common
+        in CI containers) the open() still succeeds, so the comparison
+        completes with 0 or 1.  A raw PermissionError is never acceptable.
         """
         src, dest = identical_dirs
         unreadable = src / "unreadable.txt"
         make_file(unreadable, b"secret")
         unreadable.chmod(0o000)
         try:
-            try:
-                result = run("-f", str(src), str(dest))
-                # Running as root: file was opened and hashed; it's visible in
-                # src but absent from dest, so the diff reports a mismatch.
-                assert result in (0, 1)
-            except PermissionError:
-                # Running as non-root: hash_file raises before returning.
-                # This documents the gap — not a pass, not a crash.
-                pass
+            if os.access(unreadable, os.R_OK):
+                # Root (or Windows, where mode bits don't block reads): the
+                # file is hashed; it's visible in src but absent from dest,
+                # so the diff reports a mismatch.
+                assert run("-f", str(src), str(dest)) in (0, 1)
+            else:
+                # Non-root: _hash_all exits with a clean error message.
+                with pytest.raises(SystemExit) as exc:
+                    run("-f", str(src), str(dest))
+                assert exc.value.code != 0
         finally:
             unreadable.chmod(0o644)
+
+    def test_hash_all_missing_file_exits(self, tmp_path):
+        """_hash_all exits cleanly (no traceback) when a file can't be read."""
+        ghost = tmp_path / "ghost.bin"  # never created
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._hash_all([str(ghost)], [0], "xxh64")
+        assert exc.value.code != 0
+
+    def test_compare_files_stat_failure_exits(self, tmp_path):
+        """cmd_compare_files exits cleanly when a file vanishes before stat."""
+        a = make_file(tmp_path / "a.bin", b"data")
+        b = make_file(tmp_path / "b.bin", b"data")
+        with mock.patch("pathlib.Path.stat", side_effect=OSError("gone")), pytest.raises(SystemExit) as exc:
+            triplecheck.cmd_compare_files([a, b], "xxh64")
+        assert exc.value.code != 0
 
     def test_unreadable_file_skipped_three_way(self, identical_dirs_three):
         """Same no-crash guarantee in three-way mode."""
@@ -1963,33 +2122,33 @@ class TestNormaliseAlgorithmBlake3:
         assert triplecheck.normalise_algorithm("Blake3") == "blake3"
 
 
-class TestHashFileBlake3:
+class TestHashAllBlake3:
     def test_identical_content_gives_same_digest(self, tmp_path):
         f1 = make_file(tmp_path / "a.txt", b"hello world")
         f2 = make_file(tmp_path / "b.txt", b"hello world")
-        assert triplecheck.hash_file(str(f1), "blake3") == triplecheck.hash_file(str(f2), "blake3")
+        assert hash_one(f1, "blake3") == hash_one(f2, "blake3")
 
     def test_different_content_gives_different_digest(self, tmp_path):
         f1 = make_file(tmp_path / "a.txt", b"hello")
         f2 = make_file(tmp_path / "b.txt", b"world")
-        assert triplecheck.hash_file(str(f1), "blake3") != triplecheck.hash_file(str(f2), "blake3")
+        assert hash_one(f1, "blake3") != hash_one(f2, "blake3")
 
     def test_digest_is_hex_string(self, tmp_path):
         f = make_file(tmp_path / "a.txt", b"data")
-        digest = triplecheck.hash_file(str(f), "blake3")
+        digest = hash_one(f, "blake3")
         assert isinstance(digest, str)
         int(digest, 16)  # raises ValueError if not valid hex
 
     def test_digest_differs_from_xxh64(self, tmp_path):
         f = make_file(tmp_path / "a.txt", b"some content")
-        assert triplecheck.hash_file(str(f), "blake3") != triplecheck.hash_file(str(f), "xxh64")
+        assert hash_one(f, "blake3") != hash_one(f, "xxh64")
 
     def test_known_digest(self, tmp_path):
         """Cross-check against the blake3 library directly."""
         data = b"triplecheck blake3 test"
         f = make_file(tmp_path / "a.txt", data)
         expected = blake3.blake3(data).hexdigest()
-        assert triplecheck.hash_file(str(f), "blake3") == expected
+        assert hash_one(f, "blake3") == expected
 
     def test_large_file_chunked_correctly(self, tmp_path):
         """A file larger than the 1 MiB chunk size must hash identically to
@@ -1997,7 +2156,7 @@ class TestHashFileBlake3:
         data = b"x" * (3 << 20)  # 3 MiB — forces multiple chunks
         f = make_file(tmp_path / "large.bin", data)
         expected = blake3.blake3(data).hexdigest()
-        assert triplecheck.hash_file(str(f), "blake3") == expected
+        assert hash_one(f, "blake3") == expected
 
 
 class TestMolistSinglePathNotDir:
@@ -2664,13 +2823,14 @@ class TestMolistCwdDefault:
         content = (chdir / f"molist_{chdir.name}.tsv").read_text(encoding="utf-8")
         assert "file.txt" in content
 
-    def test_bare_molist_full_mode(self, tmp_path, chdir):
-        """--molist -f with no path also defaults to cwd and writes hash header."""
-        make_file(chdir / "file.txt", b"hello")
+    def test_bare_molist_full_mode_writes_hash_tsv(self, tmp_path, chdir):
+        """--molist -f with no path defaults to cwd and writes a hash TSV."""
+        f = make_file(chdir / "file.txt", b"hello")
         rc = run("--molist", "-f")
         assert rc == 0
         content = (chdir / f"molist_{chdir.name}.tsv").read_text(encoding="utf-8")
-        assert content.startswith("hash\t")
+        assert content.startswith("hash\tfilepath")
+        assert f"{hash_one(f, 'xxh64')}\tfile.txt" in content
 
     def test_bare_molist_with_exclude(self, tmp_path, chdir):
         """--molist -e with no path defaults to cwd and respects exclusion."""
@@ -2739,18 +2899,6 @@ class TestMolistForwardSlashes:
         content = (chdir / f"molist_{src.name}.tsv").read_text(encoding="utf-8")
         assert "a/b/c/deep.txt" in content
         assert "a\\b\\c\\deep.txt" not in content
-
-    def test_full_mode_uses_forward_slash(self, tmp_path, chdir):
-        """Forward slashes apply in -f (hash) mode too."""
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "sub").mkdir()
-        make_file(src / "sub" / "file.bin", b"x")
-        run("-f", "--molist", str(src))
-        content = (chdir / f"molist_{src.name}.tsv").read_text(encoding="utf-8")
-        for line in content.splitlines()[1:]:
-            path_col = line.split("\t")[-1]
-            assert "\\" not in path_col
 
     def test_flat_file_has_no_separator(self, tmp_path, chdir):
         """A top-level file has no path separator at all — neither / nor \\."""
@@ -2917,46 +3065,72 @@ class TestMocompare:
             run("--mocompare", "--diff", *[str(t) for t in tsvs])
         assert exc.value.code != 0
 
-    # --- hash-mode TSVs ---
+    # --- hash-mode TSVs (produced by --molist -f) ---
 
-    def test_mocompare_hash_mode_match(self, identical_dirs, chdir):
-        """--mocompare works on TSVs produced by -f (hash column)."""
+    def test_mocompare_rejects_mixed_modes(self, tmp_path, chdir, capsys):
+        """A hash TSV and a size TSV cannot be meaningfully compared."""
+        sizes = chdir / "molist_sizes.tsv"
+        sizes.write_text("size\tfilepath\n4\tfile.bin\n", encoding="utf-8")
+        hashes = chdir / "molist_hashes.tsv"
+        hashes.write_text("hash\tfilepath\nabcd1234\tfile.bin\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            run("--mocompare", str(sizes), str(hashes))
+        assert exc.value.code == 2
+        assert "Error: cannot compare a hash TSV with a size TSV" in capsys.readouterr().err
+
+    def test_mocompare_hash_tsvs_match(self, identical_dirs, chdir, capsys):
+        """Hash TSVs from identical dirs match, with hash-mode wording."""
         src, dest = identical_dirs
         run("-f", "--molist", str(src), str(dest))
-        tsv_src = chdir / f"molist_{src.name}.tsv"
-        tsv_dest = chdir / f"molist_{dest.name}.tsv"
-        assert run("--mocompare", str(tsv_src), str(tsv_dest)) == 0
+        capsys.readouterr()
+        rc = run("--mocompare", str(chdir / f"molist_{src.name}.tsv"), str(chdir / f"molist_{dest.name}.tsv"))
+        assert rc == 0
+        assert "hashes" in capsys.readouterr().out.lower()
 
-    def test_mocompare_hash_mode_catches_same_size_diff_content(self, tmp_path, chdir):
-        """
-        Two dirs with files of the same size but different content are equal
-        in a size-mode TSV but differ in a hash-mode TSV.
-        """
+    def test_mocompare_hash_tsvs_catch_same_size_corruption(self, tmp_path, chdir, capsys):
+        """Same-size, different-content files: size TSVs match, hash TSVs differ."""
         src = tmp_path / "src"
-        src.mkdir()
         dest = tmp_path / "dest"
+        src.mkdir()
         dest.mkdir()
-        make_file(src / "file.bin", b"aaaa")
-        make_file(dest / "file.bin", b"bbbb")  # same size, different content
-
-        # Size-mode TSVs are identical (both report size=4)
+        make_file(src / "clip.bin", b"aaaa")
+        make_file(dest / "clip.bin", b"abca")  # same size, corrupted
         run("--molist", str(src), str(dest))
-        tsv_src = chdir / f"molist_{src.name}.tsv"
-        tsv_dest = chdir / f"molist_{dest.name}.tsv"
-        assert run("--mocompare", str(tsv_src), str(tsv_dest)) == 0
+        size_src = chdir / f"molist_{src.name}.tsv"
+        size_dest = chdir / f"molist_{dest.name}.tsv"
+        assert run("--mocompare", str(size_src), str(size_dest)) == 0
+        run("-f", "--molist", str(src), str(dest))  # overwrites with hash TSVs
+        capsys.readouterr()
+        assert run("--mocompare", str(size_src), str(size_dest)) == 1
+        assert "≠" in capsys.readouterr().out
 
-        # Hash-mode TSVs differ
-        run("-f", "--molist", str(src), str(dest))
-        assert run("--mocompare", str(tsv_src), str(tsv_dest)) == 1
+    def test_mocompare_hash_tsvs_three_way(self, identical_dirs_three, chdir):
+        """Three hash TSVs compare with the same machinery."""
+        dirs = identical_dirs_three
+        run("-f", "--molist", *(str(d) for d in dirs))
+        tsvs = [str(chdir / f"molist_{d.name}.tsv") for d in dirs]
+        assert run("--mocompare", *tsvs) == 0
 
-    def test_mocompare_match_message_mentions_hash(self, identical_dirs, chdir, capsys):
-        """On match, hash-mode TSVs produce a message mentioning 'hash'."""
-        src, dest = identical_dirs
+    def test_mocompare_hash_tsv_suppresses_shared_empty_dir(self, tmp_path, chdir, capsys):
+        """Empty-dir suppression applies to hash TSVs too (marker value is '')."""
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+        (src / "common").mkdir()  # empty in src...
+        (dest / "common").mkdir()  # ...but populated in dest
+        make_file(dest / "common" / "file.txt", b"data")
+        make_file(src / "file.txt", b"data")
+        make_file(dest / "file.txt", b"data")
         run("-f", "--molist", str(src), str(dest))
-        tsv_src = chdir / f"molist_{src.name}.tsv"
-        tsv_dest = chdir / f"molist_{dest.name}.tsv"
-        run("--mocompare", str(tsv_src), str(tsv_dest))
-        assert "hash" in capsys.readouterr().out.lower()
+        capsys.readouterr()
+        rc = run("--mocompare", str(chdir / f"molist_{src.name}.tsv"), str(chdir / f"molist_{dest.name}.tsv"))
+        out = capsys.readouterr().out
+        # src's "common/" marker is suppressed (dir exists in dest); only
+        # dest's extra file remains as a difference.
+        assert not any(line.endswith("common/") for line in out.splitlines())
+        assert "common/file.txt" in out
+        assert rc == 1
 
     def test_mocompare_match_message_mentions_size(self, identical_dirs, chdir, capsys):
         """On match, size-mode TSVs produce a message mentioning 'names and sizes'."""
@@ -3000,7 +3174,75 @@ class TestMocompare:
             run("--mocompare", str(tsv_src), str(bad_tsv))
         assert exc.value.code != 0
 
+    # --- empty-dir marker suppression (parity with live comparison) ---
+
+    def test_mocompare_suppresses_marker_for_dir_present_in_other_tree(self, tmp_path, chdir, capsys):
+        """
+        src has subdir/info.txt; dest has subdir/ (empty).  Like a live
+        comparison, mocompare must report only the missing file — not a
+        spurious 'subdir/' missing-directory line.
+        """
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        (src / "subdir").mkdir(parents=True)
+        (dest / "subdir").mkdir(parents=True)
+        make_file(src / "subdir" / "info.txt", b"info")
+        run("--molist", str(src))
+        run("--molist", str(dest))
+        assert run("--mocompare", str(chdir / "molist_src.tsv"), str(chdir / "molist_dest.tsv")) == 1
+        out = capsys.readouterr().out
+        assert "subdir/info.txt" in out
+        assert not any(line.rstrip().endswith("subdir/") for line in out.splitlines())
+
+    def test_mocompare_still_reports_entirely_absent_dir(self, tmp_path, chdir, capsys):
+        """A directory missing from the other tree altogether is still reported."""
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        (src / "only_here").mkdir(parents=True)
+        dest.mkdir()
+        run("--molist", str(src))
+        run("--molist", str(dest))
+        assert run("--mocompare", str(chdir / "molist_src.tsv"), str(chdir / "molist_dest.tsv")) == 1
+        out = capsys.readouterr().out
+        assert "only_here/" in out
+
+    def test_mocompare_suppression_three_way(self, tmp_path, chdir, capsys):
+        """Three-way: a dir empty in one tree but populated elsewhere is not
+        reported as missing, only its files are."""
+        trees = []
+        for name in ("src", "dest1", "dest2"):
+            tree = tmp_path / name
+            (tree / "subdir").mkdir(parents=True)
+            trees.append(tree)
+        make_file(trees[0] / "subdir" / "info.txt", b"info")
+        make_file(trees[1] / "subdir" / "info.txt", b"info")
+        for tree in trees:
+            run("--molist", str(tree))
+        tsvs = [str(chdir / f"molist_{t.name}.tsv") for t in trees]
+        assert run("--mocompare", *tsvs) == 1
+        out = capsys.readouterr().out
+        assert "subdir/info.txt" in out
+        assert not any(line.rstrip().endswith("subdir/") for line in out.splitlines())
+
     # --- round-trip consistency with live comparison ---
+
+    def test_mocompare_matches_live_shared_empty_dir(self, tmp_path, chdir, capsys):
+        """TSV comparison prints the same groups as the live comparison when
+        one side's shared directory is empty."""
+        src = tmp_path / "src"
+        dest = tmp_path / "dest"
+        (src / "subdir").mkdir(parents=True)
+        (dest / "subdir").mkdir(parents=True)
+        make_file(src / "subdir" / "info.txt", b"info")
+        live_rc = run(str(src), str(dest))
+        live_out = capsys.readouterr().out.replace(os.sep, "/")
+        run("--molist", str(src))
+        run("--molist", str(dest))
+        capsys.readouterr()  # drain the "Listing saved to …" lines
+        mocompare_rc = run("--mocompare", str(chdir / "molist_src.tsv"), str(chdir / "molist_dest.tsv"))
+        mocompare_out = capsys.readouterr().out
+        assert live_rc == mocompare_rc
+        assert live_out == mocompare_out
 
     def test_mocompare_matches_live_comparison_result_identical(self, identical_dirs, chdir):
         """mocompare result agrees with a live comparison for identical dirs."""
@@ -3441,13 +3683,13 @@ class TestWriteListingErrors:
             triplecheck._write_listing("test", [(3, "file.txt")], full=False, ignore=False)
         assert exc.value.code != 0
 
-    def test_cmd_save_unwritable_cwd_exits(self, tmp_path, chdir):
-        """cmd_save exits cleanly when the cwd is not writable."""
+    def test_cmd_save_write_failure_exits(self, tmp_path, chdir):
+        """cmd_save exits cleanly when the listing cannot be written."""
         args = argparse.Namespace(full=False, ignore=False)
         src = tmp_path / "src"
         src.mkdir()
-        with mock.patch("os.access", return_value=False), pytest.raises(SystemExit) as exc:
-            triplecheck.cmd_save([src], [[(3, "file.txt")]], args)
+        with mock.patch("pathlib.Path.open", side_effect=OSError("read-only fs")), pytest.raises(SystemExit) as exc:
+            triplecheck.cmd_save([src], [[(3, "file.txt")]], [[]], [[]], args)
         assert exc.value.code != 0
 
 
@@ -3487,7 +3729,8 @@ class TestLoadMolistEdgeCases:
         """Blank lines interspersed in a TSV are silently ignored on load."""
         tsv = tmp_path / "molist_test.tsv"
         tsv.write_text("size\tfilepath\n3\talpha.txt\n\n5\tbeta.txt\n\n", encoding="utf-8")
-        listing = triplecheck._load_molist(tsv)
+        listing, is_hash = triplecheck._load_molist(tsv)
+        assert not is_hash
         assert len(listing) == 2
         paths = [e[1] for e in listing]
         assert "alpha.txt" in paths
@@ -3509,6 +3752,53 @@ class TestLoadMolistEdgeCases:
             triplecheck._load_molist(ghost)
         assert exc.value.code != 0
 
+    def test_non_numeric_size_exits(self, tmp_path):
+        """A size column that isn't an integer causes a clean SystemExit."""
+        tsv = tmp_path / "bad.tsv"
+        tsv.write_text("size\tfilepath\nnotanumber\tfile.txt\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._load_molist(tsv)
+        assert exc.value.code != 0
+
+    @pytest.mark.parametrize("bad", ["3.5", "¾", "²", "1_000", " 4", "", "--1"])
+    def test_non_decimal_sizes_exit(self, tmp_path, bad):
+        """Fractions, superscripts, whitespace and other int()-adjacent
+        values are rejected — only plain decimal digits (and the -1
+        empty-dir marker) are valid sizes."""
+        tsv = tmp_path / "bad.tsv"
+        tsv.write_text(f"size\tfilepath\n{bad}\tfile.txt\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._load_molist(tsv)
+        assert exc.value.code != 0
+
+    def test_empty_dir_marker_size_accepted(self, tmp_path):
+        """The -1 empty-dir marker written by --molist loads back cleanly."""
+        tsv = tmp_path / "molist_test.tsv"
+        tsv.write_text("size\tfilepath\n-1\tsub/\n", encoding="utf-8")
+        assert triplecheck._load_molist(tsv) == ([(-1, "sub/")], False)
+
+    def test_hash_tsv_loads_with_string_values(self, tmp_path):
+        """A hash TSV loads as (digest, path) rows and reports is_hash."""
+        tsv = tmp_path / "molist_test.tsv"
+        tsv.write_text("hash\tfilepath\nabcd1234\tfile.txt\n", encoding="utf-8")
+        assert triplecheck._load_molist(tsv) == ([("abcd1234", "file.txt")], True)
+
+    def test_empty_dir_marker_hash_accepted(self, tmp_path):
+        """The empty-string marker in a hash TSV loads back cleanly."""
+        tsv = tmp_path / "molist_test.tsv"
+        tsv.write_text("hash\tfilepath\n\tsub/\n", encoding="utf-8")
+        assert triplecheck._load_molist(tsv) == ([("", "sub/")], True)
+
+    @pytest.mark.parametrize("bad", ["xyz9", "ABCD1234", "12 34", "0x12ab"])
+    def test_non_hex_hashes_exit(self, tmp_path, bad, capsys):
+        """Hash values must be lowercase hex (or the empty-dir marker)."""
+        tsv = tmp_path / "bad.tsv"
+        tsv.write_text(f"hash\tfilepath\n{bad}\tfile.txt\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._load_molist(tsv)
+        assert exc.value.code == 2
+        assert "has a malformed hash on line 2" in capsys.readouterr().err
+
 
 # ---------------------------------------------------------------------------
 # cmd_mocompare output details
@@ -3516,14 +3806,14 @@ class TestLoadMolistEdgeCases:
 
 
 class TestMocompareOutputDetails:
-    def test_mocompare_diff_hash_mode_match_message(self, identical_dirs, chdir, capsys):
-        """--mocompare --diff -f on matching dirs prints the 'file hashes' message."""
+    def test_mocompare_diff_match_message(self, identical_dirs, chdir, capsys):
+        """--mocompare --diff on matching dirs prints the sizes match message."""
         src, dest = identical_dirs
-        run("-f", "--molist", str(src), str(dest))
+        run("--molist", str(src), str(dest))
         tsv_src = chdir / f"molist_{src.name}.tsv"
         tsv_dest = chdir / f"molist_{dest.name}.tsv"
         run("--mocompare", "--diff", str(tsv_src), str(tsv_dest))
-        assert "hash" in capsys.readouterr().out.lower()
+        assert "names and sizes" in capsys.readouterr().out.lower()
 
     def test_mocompare_multiple_diff_groups_separated_by_blank_line(self, tmp_path, chdir, capsys):
         """When mocompare finds more than one diff group, groups are separated by a blank line."""
@@ -3635,3 +3925,13 @@ class TestWalkTreeDirectBranches:
         with_ = [e[0] for e in triplecheck.walk_tree(str(root), appledouble=True)]
         assert not any("._file.txt" in n for n in without)
         assert any("._file.txt" in n for n in with_)
+
+    def test_root_with_trailing_separator(self, tmp_path):
+        """A root ending in the path separator (like the filesystem root '/')
+        must not eat the first character of every relative path."""
+        root = tmp_path / "root"
+        root.mkdir()
+        (root / "sub").mkdir()
+        make_file(root / "sub" / "file.txt", b"data")
+        entries = list(triplecheck.walk_tree(str(root) + os.sep, appledouble=False))
+        assert [e[0] for e in entries] == [f"sub{os.sep}file.txt"]

@@ -29,6 +29,7 @@ Compare two (or three) directories on different machines:
 ```bash
 triplecheck --molist "path/to/local/dir1"                           # creates "molist_dir1.tsv"
 triplecheck --molist "path/to/remote/dir2"                          # creates "molist_dir2.tsv"
+triplecheck --molist -f "path/to/dir3"                              # hash listing instead of sizes
 triplecheck --mocompare "molist_dir1.tsv" "molist_dir2.tsv"
 ```
 
@@ -40,16 +41,34 @@ triplecheck --diff "path/to/src" "path/to/dst" | grep "<"
 # Copyright (c) 2026 Luis Gómez Gutiérrez. License: MIT.
 
 import argparse
-import fnmatch
 import importlib.metadata
 import os
 import sys
 import unicodedata
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal, TypeVar, cast, overload
 
 import blake3
 import xxhash
+from mhl_suite import Hasher, hash_files
+from mhl_suite.classic_seal import exclude_spec
+from mhl_suite.cli.toolkit import (
+    ORANGE,
+    RED,
+    RESET,
+    add_exclude_arguments,
+    fail,
+    install_signal_handlers,
+    interrupted,
+    log_warning,
+)
+from mhl_suite.osutils import supports_color, unreadable_message
+
+from triplecheck.update_checker import run_with_update_check
+
+if TYPE_CHECKING:
+    from pathspec import PathSpec
 
 # -----------------------------------------------------------------------------
 # Version
@@ -70,6 +89,8 @@ Entry = tuple[int, str] | tuple[str, str]
 Listing = list[tuple[int, str]] | list[tuple[str, str]]
 # A diff group is one Entry (or None if absent) per compared tree.
 Group = Sequence[Entry | None]
+# A listing value: int file size (metadata mode) or str hex digest (full mode).
+V = TypeVar("V", bound=int | str)
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +137,7 @@ _TSV_COLS = 2  # every molist TSV row has exactly 2 tab-separated columns
 def normalise_algorithm(algo: str) -> str:
     result = ALGORITHM_ALIASES.get(algo.lower())
     if result is None:
-        sys.exit(f"error: unknown algorithm '{algo}'. Choose from xxh64, xxh128, or blake3.")
+        sys.exit(fail(f"'{algo}' is not a known algorithm: choose xxh64, xxh128 or blake3"))
     return result
 
 
@@ -126,13 +147,13 @@ def normalise_algorithm(algo: str) -> str:
 def _nfc(s: str) -> str:
     """Return the NFC form of *s*.
 
-    HFS+ (Mac OS Extended) stores filenames in a Modified NFD, while APFS
-    exFAT (and most other filesystems) are normalisation-preserving (they
-    can store files in NFC or NFD).  Without normalisation, the visually
-    identical string "café.txt" can appear as two different byte sequences
-    — U+0065 U+0301 on a Mac source and U+00E9 a exFAT backup —
-    causing spurious diff results.  Normalising every relative path to NFC
-    before comparison or sorting eliminates the false positives.
+    HFS+ (Mac OS Extended) stores filenames in a Modified NFD, while APFS exFAT
+    (and most other filesystems) are normalisation-preserving (they can store
+    files in NFC or NFD).  Without normalisation, the visually identical string
+    "café.txt" can appear as two different byte sequences — U+0065 U+0301 on a
+    Mac source and U+00E9 a exFAT backup — causing spurious diff results.
+    Normalising every relative path to NFC before comparison or sorting
+    eliminates the false positives.
     """
     return unicodedata.normalize("NFC", s)
 
@@ -140,116 +161,153 @@ def _nfc(s: str) -> str:
 # ---------------------------------------------------------------------------
 # File hashing
 # ---------------------------------------------------------------------------
-_CHUNK = 1 << 20  # 1 MiB
+# Hasher factories satisfy mhl-suite's structural Hasher protocol
+# (update/hexdigest); the cast bridges the vendors' own type stubs, exactly
+# like mhl-suite's ALGO_MAP does.
+_HASHERS: dict[str, Callable[[], Hasher]] = cast(
+    "dict[str, Callable[[], Hasher]]",
+    {
+        "xxh64": xxhash.xxh64,
+        "xxh128": xxhash.xxh128,
+        "blake3": blake3.blake3,
+    },
+)
 
 
-def hash_file(path: str, algo: str) -> str:
-    """Hash a file and return the hex digest."""
-    if algo == "blake3":
-        bh = blake3.blake3()
-        with Path(path).open("rb") as f:
-            for chunk in iter(lambda: f.read(_CHUNK), b""):
-                bh.update(chunk)
-        return bh.hexdigest()
-    xh = xxhash.xxh128() if algo == "xxh128" else xxhash.xxh64()
-    with Path(path).open("rb") as f:
-        for chunk in iter(lambda: f.read(_CHUNK), b""):
-            xh.update(chunk)
-    return xh.hexdigest()
+def _hash_all(paths: Sequence[str], sizes: Sequence[int], algo: str) -> list[str]:
+    """
+    Hash files and return their hex digests in input order.
+
+    Delegates to mhl-suite's adaptive-parallel engine, which reads each file
+    once and hashes concurrently when (and only when) the storage rewards it.
+    Exits cleanly if a file cannot be read (permission denied, vanished
+    mid-scan): skipping it silently could turn a real difference into a false
+    match.
+    """
+    try:
+        return [digests[0] for digests in hash_files(list(paths), list(sizes), [_HASHERS[algo]])]
+    except OSError as e:
+        sys.exit(fail(unreadable_message(e.filename, e)))
 
 
 # ---------------------------------------------------------------------------
 # Walking a directory tree
 # ---------------------------------------------------------------------------
+def _rel_start(root: str) -> int:
+    """
+    Index where paths relative to `root` begin inside a full entry path.
+    Resolved roots normally carry no trailing separator, but the filesystem root
+    itself does ('/', 'C:\\') — strip it so the slice stays correct.
+    """
+    return len(root.rstrip(os.sep)) + 1
+
+
+def _scandir_safe(current: str) -> list[os.DirEntry[str]] | None:
+    """Return the directory's entries, or None if it cannot be read."""
+    try:
+        it = os.scandir(current)
+    except OSError:
+        return None
+    with it:
+        return list(it)
+
+
+def _is_included_dir(entry: os.DirEntry[str]) -> bool:
+    """True if entry is a real (non-symlink) dir outside EXCLUDED_DIR_PARTS."""
+    try:
+        return entry.is_dir(follow_symlinks=False) and entry.name not in EXCLUDED_DIR_PARTS
+    except OSError:
+        return False
+
+
+def _posix_rel(path: str, root_len: int) -> str:
+    """`path` relative to the walked root, with forward slashes - what a gitignore pattern matches."""
+    rel = path[root_len:]
+    return rel if os.sep == "/" else rel.replace(os.sep, "/")
+
+
+def _classify_entry(
+    entry: os.DirEntry[str],
+    rel: str,
+    appledouble: bool,
+    exclude: "PathSpec | None",
+) -> int | Literal["dir"] | None:
+    """
+    Classify a scandir entry: "dir" for a subdirectory to descend into, the file
+    size for a regular file to list, None for anything to skip (excluded names,
+    `-e` matches, symlinks, entries that cannot be inspected). `rel` is the
+    entry's root-relative posix path; `exclude` the `-e` patterns as a gitignore
+    matcher, a directory match pruning its subtree.
+    """
+    if _is_included_dir(entry):
+        return None if exclude is not None and exclude.match_file(rel + "/") else "dir"
+    name = entry.name
+    try:
+        if not entry.is_file(follow_symlinks=False):
+            return None
+    except OSError:
+        return None
+    if (
+        name in EXCLUDED_NAMES
+        or (not appledouble and name.startswith("._"))
+        or (exclude is not None and exclude.match_file(rel))
+    ):
+        return None
+    try:
+        return entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return None
+
+
 def walk_tree(
     root: str,
     appledouble: bool,
-    ignore_files: list[str] | None = None,
+    exclude: "PathSpec | None" = None,
 ) -> Iterator[tuple[str, int, str]]:
     """
     Yields (relative_path, size_in_bytes, full_path) for every regular file.
-    If `ignore_files` is given, files matching any fnmatch pattern are skipped.
+    Entries `exclude` matches (gitignore syntax, see exclude_spec) are skipped.
     """
-    root_len = len(root) + 1
+    root_len = _rel_start(root)
     stack = [root]
     while stack:
         current = stack.pop()
-        try:
-            it = os.scandir(current)
-        except OSError:
+        entries = _scandir_safe(current)
+        if entries is None:
             continue
-        with it:
-            entries = list(it)
         for entry in entries:
-            name = entry.name
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if name in EXCLUDED_DIR_PARTS:
-                        continue
-                    stack.append(entry.path)
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-            except OSError:
-                continue
-            if name in EXCLUDED_NAMES:
-                continue
-            if not appledouble and name.startswith("._"):
-                continue
-            if ignore_files and any(fnmatch.fnmatch(name, pat) for pat in ignore_files):
-                continue
-            try:
-                size = entry.stat(follow_symlinks=False).st_size
-            except OSError:
-                continue
-            yield _nfc(entry.path[root_len:]), size, entry.path
+            kind = _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude)
+            if kind == "dir":
+                stack.append(entry.path)
+            elif kind is not None:
+                yield _nfc(entry.path[root_len:]), kind, entry.path
 
 
 def walk_tree_with_empty_dirs(
     root: str,
     appledouble: bool,
-    ignore_files: list[str] | None = None,
+    exclude: "PathSpec | None" = None,
 ) -> Iterator[tuple[str, int, str]]:
     """
     Like walk_tree, but also yields (relative_path + '/', -1, full_path)
-    for empty directories. If `ignore_files` is given, matching files are skipped.
+    for empty directories. Entries `exclude` matches are skipped.
     """
-    root_len = len(root) + 1
+    root_len = _rel_start(root)
     stack = [root]
     while stack:
         current = stack.pop()
-        try:
-            it = os.scandir(current)
-        except OSError:
+        entries = _scandir_safe(current)
+        if entries is None:
             continue
-        with it:
-            entries = list(it)
         eligible_children = False
         subdirs = []
         for entry in entries:
-            name = entry.name
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if name in EXCLUDED_DIR_PARTS:
-                        continue
-                    subdirs.append(entry.path)
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-            except OSError:
-                continue
-            if name in EXCLUDED_NAMES:
-                continue
-            if not appledouble and name.startswith("._"):
-                continue
-            if ignore_files and any(fnmatch.fnmatch(name, pat) for pat in ignore_files):
-                continue
-            try:
-                size = entry.stat(follow_symlinks=False).st_size
-            except OSError:
-                continue
-            eligible_children = True
-            yield _nfc(entry.path[root_len:]), size, entry.path
+            kind = _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude)
+            if kind == "dir":
+                subdirs.append(entry.path)
+            elif kind is not None:
+                eligible_children = True
+                yield _nfc(entry.path[root_len:]), kind, entry.path
         if current != root and not eligible_children and not subdirs:
             yield _nfc(current[root_len:]) + "/", -1, current
         stack.extend(subdirs)
@@ -258,36 +316,28 @@ def walk_tree_with_empty_dirs(
 # ---------------------------------------------------------------------------
 # Building sorted listings of a directory
 # ---------------------------------------------------------------------------
-def _dir_set(root: str) -> set[str]:
+def _dir_set(root: str, exclude: "PathSpec | None" = None) -> set[str]:
     """
     Return the set of relative paths (with trailing '/') for every
     non-excluded subdirectory under `root`.  Used to suppress empty-dir
     markers that exist in at least one other tree.
     """
-    root_len = len(root) + 1
+    root_len = _rel_start(root)
     dirs: set[str] = set()
     stack = [root]
     while stack:
         current = stack.pop()
-        try:
-            it = os.scandir(current)
-        except OSError:
+        entries = _scandir_safe(current)
+        if entries is None:
             continue
-        with it:
-            entries = list(it)
         for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    if entry.name in EXCLUDED_DIR_PARTS:
-                        continue
-                    dirs.add(_nfc(entry.path[root_len:]) + "/")
-                    stack.append(entry.path)
-            except OSError:
-                continue
+            if _classify_entry(entry, _posix_rel(entry.path, root_len), True, exclude) == "dir":
+                dirs.add(_nfc(entry.path[root_len:]) + "/")
+                stack.append(entry.path)
     return dirs
 
 
-def _detect_duplicates(seen: Mapping[str, list[int] | list[str]]) -> tuple[list[str], list[str]]:
+def _detect_duplicates(seen: Mapping[str, list[V]]) -> tuple[list[str], list[str]]:
     identical_dupes: list[str] = []
     conflicting_dupes: list[str] = []
     for name, values in seen.items():
@@ -299,67 +349,89 @@ def _detect_duplicates(seen: Mapping[str, list[int] | list[str]]) -> tuple[list[
     return sorted(identical_dupes), sorted(conflicting_dupes)
 
 
+@overload
+def _flat_listing(
+    rels: Sequence[str],
+    values: list[int],
+) -> tuple[list[tuple[int, str]], list[str], list[str]]: ...
+@overload
+def _flat_listing(
+    rels: Sequence[str],
+    values: list[str],
+) -> tuple[list[tuple[str, str]], list[str], list[str]]: ...
+def _flat_listing(
+    rels: Sequence[str],
+    values: list[V],
+) -> tuple[list[tuple[V, str]], list[str], list[str]]:
+    """
+    Flat (-i) listing: one (value, file_name) entry per unique file name,
+    where `values[i]` (a size or a digest) belongs to relative path `rels[i]`.
+    Names duplicated with conflicting values are dropped and reported.
+    """
+    seen: dict[str, list[V]] = {}
+    for rel, value in zip(rels, values, strict=True):
+        seen.setdefault(Path(rel).name, []).append(value)
+    identical_dupes, conflicting_dupes = _detect_duplicates(seen)
+    conflict_set = set(conflicting_dupes)
+    result = [(values_[-1], name) for name, values_ in seen.items() if name not in conflict_set]
+    return sorted(result, key=lambda e: e[1]), identical_dupes, conflicting_dupes
+
+
 def list_metadata(
     root: str,
     ignore: bool,
     appledouble: bool,
-    ignore_files: list[str] | None = None,
+    exclude: "PathSpec | None" = None,
     other_dirs: set[str] | None = None,
 ) -> tuple[Listing, list[str], list[str]]:
     """
-    Returns (listing, identical_dupes, conflicting_dupes).
-    listing: sorted list of (size, path_or_name) tuples.
-    If `other_dirs` is given, empty-dir markers are suppressed for any
-    directory whose relative path appears in that set.
+    Returns (listing, identical_dupes, conflicting_dupes). listing: sorted list
+    of (size, path_or_name) tuples. If `other_dirs` is given, empty-dir markers
+    are suppressed for any directory whose relative path appears in that set.
     """
     if ignore:
-        seen: dict[str, list[int]] = {}
-        for rel, size, _full in walk_tree(root, appledouble, ignore_files):
-            seen.setdefault(Path(rel).name, []).append(size)
-        identical_dupes, conflicting_dupes = _detect_duplicates(seen)
-        conflict_set = set(conflicting_dupes)
-        result = [(values[-1], name) for name, values in seen.items() if name not in conflict_set]
-        return sorted(result, key=lambda e: e[1]), identical_dupes, conflicting_dupes
+        items = list(walk_tree(root, appledouble, exclude))
+        return _flat_listing([rel for rel, _size, _full in items], [size for _rel, size, _full in items])
 
     suppress = other_dirs or set()
     out = [
         (size, rel)
-        for rel, size, _full in walk_tree_with_empty_dirs(root, appledouble, ignore_files)
+        for rel, size, _full in walk_tree_with_empty_dirs(root, appledouble, exclude)
         if size != -1 or rel not in suppress
     ]
     out.sort(key=lambda e: e[1])
     return out, [], []
 
 
-def list_full(  # noqa: PLR0913
+def list_full(  # noqa: PLR0913, PLR0917
     root: str,
     algo: str,
     appledouble: bool,
     ignore: bool,
-    ignore_files: list[str] | None = None,
+    exclude: "PathSpec | None" = None,
     other_dirs: set[str] | None = None,
 ) -> tuple[Listing, list[str], list[str]]:
     """
-    Returns (listing, identical_dupes, conflicting_dupes).
-    listing: sorted list of (hex_digest, name_or_path) tuples.
-    If `other_dirs` is given, empty-dir markers are suppressed for any
-    directory whose relative path appears in that set.
+    Returns (listing, identical_dupes, conflicting_dupes). listing: sorted list
+    of (hex_digest, name_or_path) tuples. If `other_dirs` is given, empty-dir
+    markers are suppressed for any directory whose relative path appears in that
+    set.
     """
     if ignore:
-        seen: dict[str, list[str]] = {}
-        for rel, _size, full in walk_tree(root, appledouble, ignore_files):
-            seen.setdefault(Path(rel).name, []).append(hash_file(full, algo))
-        identical_dupes, conflicting_dupes = _detect_duplicates(seen)
-        conflict_set = set(conflicting_dupes)
-        result = [(values[-1], name) for name, values in seen.items() if name not in conflict_set]
-        return sorted(result, key=lambda e: e[1]), identical_dupes, conflicting_dupes
+        items = list(walk_tree(root, appledouble, exclude))
+        digests = _hash_all([full for _rel, _size, full in items], [size for _rel, size, _full in items], algo)
+        return _flat_listing([rel for rel, _size, _full in items], digests)
 
     suppress = other_dirs or set()
-    results = [
-        (hash_file(full, algo) if size != -1 else "", rel)
-        for rel, size, full in walk_tree_with_empty_dirs(root, appledouble, ignore_files)
+    items = [
+        (rel, size, full)
+        for rel, size, full in walk_tree_with_empty_dirs(root, appledouble, exclude)
         if size != -1 or rel not in suppress
     ]
+    files = [(rel, full) for rel, size, full in items if size != -1]
+    digests = _hash_all([full for _rel, full in files], [size for _rel, size, _full in items if size != -1], algo)
+    results: list[tuple[str, str]] = [("", rel) for rel, size, _full in items if size == -1]
+    results += [(digest, rel) for digest, (rel, _full) in zip(digests, files, strict=True)]
     results.sort(key=lambda e: e[1])
     return results, [], []
 
@@ -367,13 +439,13 @@ def list_full(  # noqa: PLR0913
 # ---------------------------------------------------------------------------
 # Three-way diff
 # ---------------------------------------------------------------------------
-def diff_three(listings: list[Listing]) -> Generator[Group, None, None]:
+def diff_three(listings: Sequence[Listing]) -> Generator[Group, None, None]:
     """
     N-way sorted merge diff (N = 2 or 3).
 
-    Each listing is a sorted list of (value, path) tuples. Yields one group
-    per unique path that differs across listings: a list of N entries, each
-    either (value, path) or None if that path is absent from that listing.
+    Each listing is a sorted list of (value, path) tuples. Yields one group per
+    unique path that differs across listings: a list of N entries, each either
+    (value, path) or None if that path is absent from that listing.
     """
     n = len(listings)
     indices = [0] * n
@@ -451,14 +523,9 @@ def render_diff(a: Listing, b: Listing) -> int:
 # ---------------------------------------------------------------------------
 # Rendering a diff group as a triad
 # ---------------------------------------------------------------------------
-RED = "\033[31m"
-ORANGE = "\033[38;5;208m"
-RESET = "\033[0m"
-
-
 def _colourise(line: str, symbol: str) -> str:
-    """Wrap line in an ANSI colour based on its symbol, when stdout is a TTY."""
-    if sys.stdout.isatty():
+    """Wrap line in an ANSI colour based on its symbol, when stdout takes colour (TTY, NO_COLOR, FORCE_COLOR)."""
+    if supports_color(sys.stdout):
         if symbol == "∄":
             return f"{RED}{line}{RESET}"
         if symbol == "≠":
@@ -492,8 +559,8 @@ def render_group(group: Group) -> str:
         >  = photos/img_001.jpg
         >> ∄ photos/img_001.jpg
 
-    Lines with ∄ are coloured red; lines with ≠ are coloured yellow.
-    Colour is suppressed when stdout is not a TTY.
+    Lines with ∄ are coloured red; lines with ≠ are coloured orange.
+    Colour follows supports_color: off when stdout is not a TTY or NO_COLOR is set.
     """
     display_path = next(e[1] for e in group if e is not None)
     lines = []
@@ -518,15 +585,31 @@ def _write_listing(name: str, listing: Listing, full: bool, ignore: bool) -> Non
             f.writelines(f"{tup[0]}\t{_nfc(str(tup[1])).replace(os.sep, '/')}\n" for tup in listing)
         print(f"Listing saved to {out}")
     except OSError as e:
-        sys.exit(f"error: could not write to current directory: {e}")
+        sys.exit(fail(f"'{out}' cannot be written: {e.strerror or e}"))
 
 
-def cmd_save(paths: list[Path], listings: list[Listing], args: argparse.Namespace) -> int:
-    cwd = Path.cwd()
-    if not os.access(cwd, os.W_OK):
-        sys.exit(f"error: current directory is not writable: {cwd}")
+def cmd_save(
+    paths: list[Path],
+    listings: list[Listing],
+    all_ident: list[list[str]],
+    all_conflict: list[list[str]],
+    args: argparse.Namespace,
+) -> int:
+    for path, ident, conflict in zip(paths, all_ident, all_conflict, strict=True):
+        _print_dupe_warnings(path.name, ident, conflict, args.full)
+    if any(all_conflict):
+        print("\n🛑 No listings saved: conflicting duplicates would be missing from them (see warnings above).\n")
+        return 2
+    used: set[str] = set()
     for path, listing in zip(paths, listings, strict=True):
-        _write_listing(path.name, listing, args.full, args.ignore)
+        # Same-named roots (e.g. "photos" on two drives) must not clobber
+        # each other's TSV: suffix repeated names within this invocation.
+        name, n = path.name, 1
+        while name in used:
+            n += 1
+            name = f"{path.name}_{n}"
+        used.add(name)
+        _write_listing(name, listing, args.full, args.ignore)
     return 0
 
 
@@ -542,16 +625,36 @@ def _print_dupe_warnings(
     if conflicting:
         unit = "hashes" if full else "sizes"
         for name in conflicting:
-            print(
-                f"  ⚠️  {name} found multiple times in {label} with different {unit} — skipped",
-                file=sys.stderr,
-            )
+            log_warning(f"  ⚠️  {name} found multiple times in {label} with different {unit} — skipped")
     if identical:
         names = ", ".join(identical)
-        print(
-            f"  👯 Duplicate files in {label} (identical): {names}",
-            file=sys.stderr,
-        )
+        log_warning(f"  👯 Duplicate files in {label} (identical): {names}")
+
+
+# ---------------------------------------------------------------------------
+# Shared result rendering
+# ---------------------------------------------------------------------------
+def _print_match(names: Sequence[str], full: bool) -> None:
+    quoted = " and ".join(f'"{n}"' for n in names)
+    if full:
+        print(f"\n🎉 It's a match! File hashes from {quoted} are identical.\n")
+    else:
+        print(f"\n🎉 It's a match! File names and sizes from {quoted} are matching.\n")
+
+
+def _print_ident_dupes_note(all_ident: list[list[str]]) -> None:
+    """Lead-in printed before a match message when identical dupes exist."""
+    if any(all_ident):
+        names = ", ".join(sorted({n for d in all_ident for n in d}))
+        print(f"  👯 Duplicate files were found ({names}) but...")
+
+
+def _print_groups(groups: Sequence[Group]) -> None:
+    write = sys.stdout.write
+    for i, group in enumerate(groups):
+        write(render_group(group) + "\n")
+        if i < len(groups) - 1:
+            write("\n")
 
 
 # ---------------------------------------------------------------------------
@@ -559,12 +662,15 @@ def _print_dupe_warnings(
 # ---------------------------------------------------------------------------
 def cmd_compare_files(paths: list[Path], algo: str) -> int:
     """Two- or three-way file hash comparison using triad rendering."""
-    hashes = [hash_file(str(p), algo) for p in paths]
+    try:
+        sizes = [p.stat().st_size for p in paths]
+    except OSError as e:
+        sys.exit(fail(unreadable_message(e.filename, e)))
+    hashes = _hash_all([str(p) for p in paths], sizes, algo)
     names = [p.name for p in paths]
 
     if len(set(hashes)) == 1:
-        quoted = " and ".join(f'"{n}"' for n in names)
-        print(f"\n🎉 It's a match! File hashes from {quoted} are identical.\n")
+        _print_match(names, full=True)
         return 0
 
     # All names the same (e.g. two files called "photo.jpg" in different dirs):
@@ -587,26 +693,16 @@ def _render_diff_mode(
 ) -> int:
     """Render --diff output for a two-way comparison."""
     if len(paths) != _TWO_WAY:
-        sys.exit("error: --diff only supports 2-way comparison.")
+        sys.exit(fail("--diff only supports a 2-way comparison"))
     for i, _p in enumerate(paths):
         _print_dupe_warnings(LABELS[i], all_ident[i], all_conflict[i], args.full)
-    if any(c for c in all_conflict):
+    if any(all_conflict):
         print("\n🛑 Comparison incomplete due to conflicting duplicates (see warnings above).\n")
         return 2
-    src, dest = paths
     rc = render_diff(listings[0], listings[1])
     if rc == 0:
-        has_ident_dupes = any(d for d in all_ident)
-        if has_ident_dupes:
-            all_names = sorted({n for d in all_ident for n in d})
-            print(
-                f"  👯 Duplicate files were found ({', '.join(all_names)}) but...",
-                file=sys.stderr,
-            )
-        if args.full:
-            print(f'\n🎉 It\'s a match! File hashes from "{src.name}" and "{dest.name}" are identical.\n')
-        else:
-            print(f'\n🎉 It\'s a match! File names and sizes from "{src.name}" and "{dest.name}" are matching.\n')
+        _print_ident_dupes_note(all_ident)
+        _print_match([p.name for p in paths], args.full)
     return rc
 
 
@@ -621,42 +717,27 @@ def _render_triad_mode(
     for i, _p in enumerate(paths):
         _print_dupe_warnings(LABELS[i], all_ident[i], all_conflict[i], args.full)
 
-    if any(c for c in all_conflict):
+    if any(all_conflict):
         print("\n🛑 Comparison incomplete due to conflicting duplicates (see warnings above).\n")
         return 2
 
     groups = list(diff_three(listings))
-    has_ident_dupes = any(d for d in all_ident)
-
     if not groups:
-        if has_ident_dupes:
-            all_names = sorted({n for d in all_ident for n in d})
-            print(
-                f"  👯 Duplicate files were found ({', '.join(all_names)}) but...",
-                file=sys.stderr,
-            )
-        names = " and ".join(f'"{p.name}"' for p in paths)
-        if args.full:
-            print(f"\n🎉 It's a match! File hashes from {names} are identical.\n")
-        else:
-            print(f"\n🎉 It's a match! File names and sizes from {names} are matching.\n")
+        _print_ident_dupes_note(all_ident)
+        _print_match([p.name for p in paths], args.full)
         return 0
 
-    write = sys.stdout.write
-    for i, group in enumerate(groups):
-        write(render_group(group) + "\n")
-        if i < len(groups) - 1:
-            write("\n")
+    _print_groups(groups)
     return 1
 
 
 def cmd_compare_dirs(paths: list[Path], args: argparse.Namespace) -> int:
     """Two- or three-way directory comparison."""
-    ignore_files = args.exclude or None
+    exclude = _exclude_matcher(args)
 
     # Pre-compute dir sets for each root so each listing can suppress
     # empty-dir markers for directories that exist in any other tree.
-    dir_sets = [_dir_set(str(p)) for p in paths]
+    dir_sets = [_dir_set(str(p), exclude) for p in paths]
 
     listings: list[Listing] = []
     all_ident: list[list[str]] = []
@@ -665,17 +746,15 @@ def cmd_compare_dirs(paths: list[Path], args: argparse.Namespace) -> int:
     for i, p in enumerate(paths):
         other_dirs = set().union(*(dir_sets[j] for j in range(len(paths)) if j != i))
         if args.full:
-            lst, ident, conflict = list_full(
-                str(p), args.algorithm, args.appledouble, args.ignore, ignore_files, other_dirs
-            )
+            lst, ident, conflict = list_full(str(p), args.algorithm, args.appledouble, args.ignore, exclude, other_dirs)
         else:
-            lst, ident, conflict = list_metadata(str(p), args.ignore, args.appledouble, ignore_files, other_dirs)
+            lst, ident, conflict = list_metadata(str(p), args.ignore, args.appledouble, exclude, other_dirs)
         listings.append(lst)
         all_ident.append(ident)
         all_conflict.append(conflict)
 
     if args.molist:
-        return cmd_save(paths, listings, args)
+        return cmd_save(paths, listings, all_ident, all_conflict, args)
 
     if args.diff:
         return _render_diff_mode(listings, paths, all_ident, all_conflict, args)
@@ -686,26 +765,37 @@ def cmd_compare_dirs(paths: list[Path], args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 # Compare saved molist TSV files
 # ---------------------------------------------------------------------------
-def _load_molist(path: Path) -> Listing:
+# Hash TSV values are the lowercase hex digests _write_listing saves; the
+# empty string is the empty-dir marker (mirroring live full listings).
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _check_molist_value(raw_val: str, is_hash: bool, lineno: int, path: Path) -> None:
+    """Exit cleanly when a TSV value column doesn't fit its header's mode."""
+    if is_hash:
+        if raw_val and not set(raw_val) <= _HEX_DIGITS:
+            sys.exit(fail(f"'{path}' has a malformed hash on line {lineno}: {raw_val!r}"))
+    # isdecimal admits exactly the plain decimal digits int() needs —
+    # rejecting fractions, superscripts, whitespace and underscores.
+    # "-1" is the empty-dir marker.
+    elif not raw_val.removeprefix("-").isdecimal():
+        sys.exit(fail(f"'{path}' has a malformed size on line {lineno}: {raw_val!r}"))
+
+
+def _load_molist(path: Path) -> tuple[Listing, bool]:
     """
-    Load a molist TSV produced by --molist.
-    Returns a sorted list of (value, filepath) tuples where value is either
-    an int (size) or a str (hash), matching the format of live listings.
-    Paths are NFC-normalised on load so that TSVs produced before the NFC
-    fix (or on a different OS) compare correctly against NFC-normalised
-    live listings.
+    Load a molist TSV produced by --molist. Returns (listing, is_hash): a sorted
+    list of (value, filepath) tuples — int sizes or str hex digests, matching
+    live listings — plus whether the TSV is a hash (--molist -f) listing. Paths
+    are NFC-normalised on load so that TSVs produced before the NFC fix (or on a
+    different OS) compare correctly against NFC-normalised live listings.
     """
-    # Collect raw (val_str, filepath) rows first, then convert to the right
-    # typed list so the return type matches Listing without a cast.
     rows: list[tuple[str, str]] = []
-    is_hash: bool
     try:
         with path.open(encoding="utf-8") as f:
             header = f.readline().strip().split("\t")
             if len(header) < _TSV_COLS or header[0] not in ("hash", "size"):
-                sys.exit(
-                    f"error: '{path}' doesn't look like a molist TSV (expected 'hash' or 'size' as the first column)."
-                )
+                sys.exit(fail(f"'{path}' is not a molist TSV: the first column must be 'hash' or 'size'"))
             is_hash = header[0] == "hash"
             for lineno, raw_line in enumerate(f, start=2):
                 line = raw_line.rstrip("\n")
@@ -713,69 +803,112 @@ def _load_molist(path: Path) -> Listing:
                     continue
                 parts = line.split("\t", 1)
                 if len(parts) != _TSV_COLS:
-                    sys.exit(f"error: malformed line {lineno} in '{path}': {line!r}")
+                    sys.exit(fail(f"'{path}' has a malformed line {lineno}: {line!r}"))
                 raw_val, filepath = parts
+                _check_molist_value(raw_val, is_hash, lineno, path)
                 rows.append((raw_val, _nfc(filepath)))
     except OSError as e:
-        sys.exit(f"error: cannot read '{path}': {e}")
+        sys.exit(fail(unreadable_message(path, e)))
     rows.sort(key=lambda e: e[1])
     if is_hash:
-        str_listing: list[tuple[str, str]] = [(v, p) for v, p in rows]
-        return str_listing
-    int_listing: list[tuple[int, str]] = [(int(v), p) for v, p in rows]
-    return int_listing
+        return rows, True
+    return [(int(v), p) for v, p in rows], False
+
+
+def _tsv_dir_set(listing: Listing) -> set[str]:
+    """
+    Every directory represented in a TSV listing: empty-dir markers plus all
+    ancestor directories of every entry (TSV paths always use '/').
+    """
+    dirs: set[str] = set()
+    for _val, path in listing:
+        segments = path.rstrip("/").split("/")
+        dir_segments = segments if path.endswith("/") else segments[:-1]
+        prefix = ""
+        for segment in dir_segments:
+            prefix += segment + "/"
+            dirs.add(prefix)
+    return dirs
+
+
+def _suppress_shared_empty_dirs(listings: list[Listing]) -> list[Listing]:
+    """
+    Mirror the live-compare rule for TSV listings: drop an empty-dir marker
+    when the directory exists in any other listing's tree, so that only
+    directories entirely absent from the other side(s) are reported.
+    """
+    dir_sets = [_tsv_dir_set(lst) for lst in listings]
+    result: list[Listing] = []
+    for i, lst in enumerate(listings):
+        others: set[str] = set().union(*(dir_sets[j] for j in range(len(listings)) if j != i))
+        kept = [e for e in lst if not e[1].endswith("/") or e[1] not in others]
+        result.append(cast("Listing", kept))
+    return result
 
 
 def cmd_mocompare(paths: list[Path], args: argparse.Namespace) -> int:
     """Compare two or three molist TSV files using the same diff machinery."""
-    listings: list[Listing] = [_load_molist(p) for p in paths]
-
-    # Infer full/size mode from the first file's header to decide wording.
-    with paths[0].open(encoding="utf-8") as f:
-        first_col = f.readline().strip().split("\t")[0]
-    is_hash = first_col == "hash"
+    loaded = [_load_molist(p) for p in paths]
+    modes = {is_hash for _lst, is_hash in loaded}
+    if len(modes) > 1:
+        sys.exit(fail("cannot compare a hash TSV with a size TSV: recreate the listings with the same --molist mode"))
+    is_hash = modes.pop()
+    listings = _suppress_shared_empty_dirs([lst for lst, _is_hash in loaded])
+    names = [p.stem for p in paths]
 
     if args.diff:
         if len(paths) != _TWO_WAY:
-            sys.exit("error: --diff only supports 2-way comparison.")
+            sys.exit(fail("--diff only supports a 2-way comparison"))
         rc = render_diff(listings[0], listings[1])
         if rc == 0:
-            names = f'"{paths[0].stem}" and "{paths[1].stem}"'
-            if is_hash:
-                print(f"\n🎉 It's a match! File hashes from {names} are identical.\n")
-            else:
-                print(f"\n🎉 It's a match! File names and sizes from {names} are matching.\n")
+            _print_match(names, full=is_hash)
         return rc
 
     groups = list(diff_three(listings))
     if not groups:
-        names = " and ".join(f'"{p.stem}"' for p in paths)
-        if is_hash:
-            print(f"\n🎉 It's a match! File hashes from {names} are identical.\n")
-        else:
-            print(f"\n🎉 It's a match! File names and sizes from {names} are matching.\n")
+        _print_match(names, full=is_hash)
         return 0
 
-    write = sys.stdout.write
-    for i, group in enumerate(groups):
-        write(render_group(group) + "\n")
-        if i < len(groups) - 1:
-            write("\n")
+    _print_groups(groups)
     return 1
 
 
 # ---------------------------------------------------------------------------
 # Command-line interface
 # ---------------------------------------------------------------------------
+def _validate_flag_combos(args: argparse.Namespace) -> None:
+    """Reject flag combinations that would silently change meaning."""
+    if args.molist and (args.diff or args.mocompare):
+        sys.exit(fail("--molist cannot be combined with --diff or --mocompare"))
+
+
+def _exclude_matcher(args: argparse.Namespace) -> "PathSpec | None":
+    """The `-e` patterns as one gitignore matcher, or None when there are none."""
+    return exclude_spec(args.exclude)
+
+
+def _molist_single(path_str: str, args: argparse.Namespace) -> int:
+    """Save a listing for the single-path --molist form."""
+    p_resolved = Path(path_str).resolve()
+    if not p_resolved.is_dir():
+        sys.exit(fail("--molist requires directory paths"))
+    exclude = _exclude_matcher(args)
+    if args.full:
+        lst, ident, conflict = list_full(str(p_resolved), args.algorithm, args.appledouble, args.ignore, exclude)
+    else:
+        lst, ident, conflict = list_metadata(str(p_resolved), args.ignore, args.appledouble, exclude)
+    return cmd_save([p_resolved], [lst], [ident], [conflict], args)
+
+
 def _dispatch_mocompare(resolved: list[Path], args: argparse.Namespace) -> int:
     """Validate TSV paths and delegate to cmd_mocompare."""
     for rp in resolved:
         if not rp.is_file():
-            sys.exit(f"error: '{rp}' is not a file. --mocompare expects molist TSV paths.")
+            sys.exit(fail(f"'{rp}' is not a file: --mocompare expects molist TSV paths"))
     return cmd_mocompare(resolved, args)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _run(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description="Two- or three-way comparison tool for files and directories",
     )
@@ -787,21 +920,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="ignore folder structure (compare flat list of file names and sizes)",
     )
-    p.add_argument(
-        "-e",
-        "--exclude",
-        action="append",
-        metavar="PATTERN",
-        default=[],
-        help="exclude files whose names match PATTERN",
-    )
+    add_exclude_arguments(p)
     p.add_argument("-f", "--full", action="store_true", help="full directory comparison: hash every file (slower)")
     p.add_argument(
         "-a", "--algorithm", default="xxh64", metavar="[xxh64|xxh128|blake3]", help="hash algorithm (default: xxh64)"
     )
     p.add_argument("-X", "--appledouble", action="store_true", help="include AppleDouble (._*) files")
     p.add_argument("--diff", action="store_true", help="classic diff-style output (2-way comparison only)")
-    p.add_argument("--molist", action="store_true", help="save TSV listing(s) to the current directory")
+    p.add_argument(
+        "--molist",
+        action="store_true",
+        help="save listing TSV(s) to the current directory (sizes, or hashes with -f)",
+    )
     p.add_argument("--mocompare", action="store_true", help="compare two or three molist TSV files saved by --molist")
     p.add_argument("--version", action="version", version=__version__)
 
@@ -814,6 +944,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(raw_argv)
     args.algorithm = normalise_algorithm(args.algorithm)
 
+    _validate_flag_combos(args)
+
     # `triplecheck --molist` with no paths → default to cwd.
     if args.molist and not args.paths:
         raw_argv.append(str(Path.cwd()))
@@ -825,23 +957,11 @@ def main(argv: list[str] | None = None) -> int:
     # Single-path invocation: only valid with --molist.
     if len(raw_paths) == 1:
         if not args.molist:
-            sys.exit(
-                "error: at least two paths are required for comparison. "
-                "Use --molist to save a listing from a single path."
-            )
-        p_resolved = Path(raw_paths[0]).resolve()
-        if not p_resolved.is_dir():
-            sys.exit("error: source must be a directory when using --molist with a single path.")
-        ignore_files = args.exclude or None
-        lst, _, _ = (
-            list_full(str(p_resolved), args.algorithm, args.appledouble, args.ignore, ignore_files)
-            if args.full
-            else list_metadata(str(p_resolved), args.ignore, args.appledouble, ignore_files)
-        )
-        return cmd_save([p_resolved], [lst], args)
+            sys.exit(fail("at least two paths are required for a comparison: --molist saves a listing from one"))
+        return _molist_single(raw_paths[0], args)
 
     if len(raw_paths) < _MIN_PATHS or len(raw_paths) > _MAX_PATHS:
-        sys.exit("error: provide two or three paths to compare (or one with --molist).")
+        sys.exit(fail("provide two or three paths to compare, or one with --molist"))
 
     resolved = [Path(rp).resolve() for rp in raw_paths]
 
@@ -849,10 +969,13 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_mocompare(resolved, args)
 
     if len(set(resolved)) != len(resolved):
-        sys.exit("error: all paths must be different.")
+        sys.exit(fail("all paths must be different"))
 
     are_files = [p.is_file() for p in resolved]
     are_dirs = [p.is_dir() for p in resolved]
+
+    if args.molist and not all(are_dirs):
+        sys.exit(fail("--molist requires directory paths"))
 
     if all(are_files):
         return cmd_compare_files(resolved, args.algorithm)
@@ -860,7 +983,16 @@ def main(argv: list[str] | None = None) -> int:
     if all(are_dirs):
         return cmd_compare_dirs(resolved, args)
 
-    sys.exit("error: all paths must be of the same type (all files or all directories).")
+    sys.exit(fail("all paths must be of the same type: all files or all directories"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI, printing a PyPI upgrade hint on the way out; Ctrl+C and SIGTERM end it with one word."""
+    install_signal_handlers()
+    try:
+        return run_with_update_check("triplecheck", __version__, lambda: _run(argv))
+    except KeyboardInterrupt as exc:
+        return interrupted(exc)
 
 
 if __name__ == "__main__":  # pragma: no cover
