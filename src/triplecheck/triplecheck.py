@@ -666,12 +666,16 @@ def cmd_save(
         return 2
     used: set[str] = set()
     for path, listing in zip(paths, listings, strict=True):
-        # Same-named roots (e.g. "photos" on two drives) must not clobber
-        # each other's TSV: suffix repeated names within this invocation.
-        name, n = path.name, 1
+        # Same-named roots (e.g. "photos" on two drives) must not clobber each
+        # other's TSV: suffix repeated names within this invocation. The name is
+        # NFC, like the paths inside: it is the form a keyboard types, so the
+        # file can be named on a volume that tells the forms apart, and two
+        # roots spelling one name differently count as repeats.
+        base = _nfc(path.name)
+        name, n = base, 1
         while name in used:
             n += 1
-            name = f"{path.name}_{n}"
+            name = f"{base}_{n}"
         used.add(name)
         _write_listing(name, listing, args.full, args.ignore)
     return 0

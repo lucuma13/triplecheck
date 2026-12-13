@@ -2327,6 +2327,33 @@ class TestEquivalentNames:
         assert "No listings saved" in out
         assert list(chdir.iterdir()) == []
 
+    def test_listing_file_is_named_in_nfc(self, tmp_path, chdir):
+        """
+        The form a keyboard types, so the saved file can be named on a volume
+        that tells the forms apart.
+        """
+        root = tmp_path / "rose\u0301"
+        root.mkdir()
+        make_file(root / "a.txt", b"x")
+        assert run("--molist", str(root)) == 0
+        assert [f.name for f in chdir.iterdir()] == ["molist_ros\u00e9.tsv"]
+
+    def test_roots_spelling_one_name_differently_do_not_share_a_listing_file(self, tmp_path, chdir):
+        """
+        One folder name, composed on one drive and decomposed on the other: two
+        files, neither overwritten.
+        """
+        first, second = tmp_path / "A" / "rose\u0301", tmp_path / "B" / "ros\u00e9"
+        for root, data in ((first, b"from A"), (second, b"from B, longer")):
+            root.mkdir(parents=True)
+            make_file(root / "clip.mov", data)
+        assert run("--molist", str(first), str(second)) == 0
+        saved = {f.name: f.read_text(encoding="utf-8") for f in chdir.iterdir()}
+        assert saved == {
+            "molist_ros\u00e9.tsv": "size\tfilepath\n6\tclip.mov\n",
+            "molist_ros\u00e9_2.tsv": "size\tfilepath\n14\tclip.mov\n",
+        }
+
     def test_survey_reports_the_names_as_the_directory_spells_them(self, twins):
         src, _dest = twins
         dirs, equivalent = triplecheck._survey(str(src), appledouble=False)
