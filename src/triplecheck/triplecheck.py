@@ -83,7 +83,7 @@ except importlib.metadata.PackageNotFoundError:  # pragma: no cover
 # ---------------------------------------------------------------------------
 # Type aliases
 # ---------------------------------------------------------------------------
-# A listing entry is (value, path) — value is either an int file size
+# A listing entry is (value, path) - value is either an int file size
 # (metadata mode) or a hex digest string (full mode).
 Entry = tuple[int, str] | tuple[str, str]
 # A listing is a sorted sequence of Entry tuples.
@@ -152,8 +152,8 @@ def _nfc(s: str) -> str:
     HFS+ (Mac OS Extended) stores filenames in a Modified NFD, while APFS exFAT
     (and most other filesystems) are normalisation-preserving (they can store
     files in NFC or NFD).  Without normalisation, the visually identical string
-    "café.txt" can appear as two different byte sequences — U+0065 U+0301 on a
-    Mac source and U+00E9 a exFAT backup — causing spurious diff results.
+    "café.txt" can appear as two different byte sequences - U+0065 U+0301 on a
+    Mac source and U+00E9 a exFAT backup - causing spurious diff results.
     Normalising every relative path to NFC before comparison or sorting
     eliminates the false positives.
     """
@@ -213,7 +213,7 @@ def _rel_start(root: str) -> int:
     """
     Index where paths relative to `root` begin inside a full entry path.
     Resolved roots normally carry no trailing separator, but the filesystem root
-    itself does ('/', 'C:\\') — strip it so the slice stays correct.
+    itself does ('/', 'C:\\') - strip it so the slice stays correct.
     """
     return len(root.rstrip(os.sep)) + 1
 
@@ -641,7 +641,7 @@ def _print_dupe_warnings(
     if conflicting:
         unit = "hashes" if full else "sizes"
         for name in conflicting:
-            log_warning(f"  ⚠️  {name} found multiple times in {label} with different {unit} — skipped")
+            log_warning(f"  ⚠️  {name} found multiple times in {label} with different {unit} - skipped")
     if identical:
         names = ", ".join(identical)
         log_warning(f"  👯 Duplicate files in {label} (identical): {names}")
@@ -791,7 +791,7 @@ def _check_molist_value(raw_val: str, is_hash: bool, lineno: int, path: Path) ->
     if is_hash:
         if raw_val and not set(raw_val) <= _HEX_DIGITS:
             sys.exit(fail(f"'{path}' has a malformed hash on line {lineno}: {raw_val!r}"))
-    # isdecimal admits exactly the plain decimal digits int() needs —
+    # isdecimal admits exactly the plain decimal digits int() needs -
     # rejecting fractions, superscripts, whitespace and underscores.
     # "-1" is the empty-dir marker.
     elif not raw_val.removeprefix("-").isdecimal():
@@ -801,8 +801,8 @@ def _check_molist_value(raw_val: str, is_hash: bool, lineno: int, path: Path) ->
 def _load_molist(path: Path) -> tuple[Listing, bool]:
     """
     Load a molist TSV produced by --molist. Returns (listing, is_hash): a sorted
-    list of (value, filepath) tuples — int sizes or str hex digests, matching
-    live listings — plus whether the TSV is a hash (--molist -f) listing. Paths
+    list of (value, filepath) tuples - int sizes or str hex digests, matching
+    live listings - plus whether the TSV is a hash (--molist -f) listing. Paths
     are NFC-normalised on load so that TSVs produced before the NFC fix (or on a
     different OS) compare correctly against NFC-normalised live listings.
     """

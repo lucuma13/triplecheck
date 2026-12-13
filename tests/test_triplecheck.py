@@ -115,7 +115,7 @@ def dirs_same_files_different_structure(tmp_path):
 def dirs_with_identical_dupes(tmp_path):
     """
     Same files in different subdirs, plus the same filename duplicated within
-    one tree with identical content — should still report a match under -i.
+    one tree with identical content - should still report a match under -i.
     """
     src = tmp_path / "src"
     dest = tmp_path / "dest"
@@ -132,7 +132,7 @@ def dirs_with_identical_dupes(tmp_path):
 @pytest.fixture
 def dirs_with_conflicting_dupes(tmp_path):
     """
-    Same filenames in different subdirs within src, but different sizes —
+    Same filenames in different subdirs within src, but different sizes -
     conflicting duplicates, should exit 2 under -i.
     """
     src = tmp_path / "src"
@@ -365,7 +365,7 @@ class TestDiffThree:
 
 
 # ---------------------------------------------------------------------------
-# Unit tests for diff_sorted() — the two-way merge kernel used by --diff
+# Unit tests for diff_sorted() - the two-way merge kernel used by --diff
 # ---------------------------------------------------------------------------
 
 
@@ -574,7 +574,7 @@ class TestFileComparison:
 
 
 # ---------------------------------------------------------------------------
-# Directory comparison — metadata mode (default), two-way
+# Directory comparison - metadata mode (default), two-way
 # ---------------------------------------------------------------------------
 
 
@@ -617,7 +617,7 @@ class TestDirMetadataTwoWay:
 
 
 # ---------------------------------------------------------------------------
-# Directory comparison — full mode (-f), two-way
+# Directory comparison - full mode (-f), two-way
 # ---------------------------------------------------------------------------
 
 
@@ -671,7 +671,7 @@ class TestDirFullTwoWay:
 
 
 # ---------------------------------------------------------------------------
-# Directory comparison — metadata mode, three-way
+# Directory comparison - metadata mode, three-way
 # ---------------------------------------------------------------------------
 
 
@@ -724,7 +724,7 @@ class TestDirMetadataThreeWay:
 
 
 # ---------------------------------------------------------------------------
-# Directory comparison — full mode (-f), three-way
+# Directory comparison - full mode (-f), three-way
 # ---------------------------------------------------------------------------
 
 
@@ -1340,7 +1340,7 @@ class TestOutputFormatting:
         src, dest = identical_dirs
         assert run(str(src), str(dest)) == 0
         captured = capsys.readouterr()
-        # No triad lines — only the success message
+        # No triad lines - only the success message
         for line in captured.out.splitlines():
             assert not line.startswith("<")
             assert not line.startswith(">")
@@ -1385,7 +1385,7 @@ class TestEmptyDirectories:
     The rule: an empty-dir marker appears ONLY when a directory is entirely
     absent from the other side.  If both/all sides have the directory but one
     is empty (because its files differ or are missing), only the files
-    themselves should appear — the empty-dir marker is suppressed.
+    themselves should appear - the empty-dir marker is suppressed.
     """
 
     # --- core rule: dir exists on both sides, one empty (two-way) ---
@@ -1477,7 +1477,7 @@ class TestEmptyDirectories:
     # --- nested shared dirs (two-way) ---
 
     def test_nested_shared_dir_suppressed(self, tmp_path, capsys):
-        """Nested dir on both sides; file missing from one — no dir marker."""
+        """Nested dir on both sides; file missing from one - no dir marker."""
         src = tmp_path / "src"
         src.mkdir()
         dest = tmp_path / "dest"
@@ -1571,7 +1571,7 @@ class TestEmptyDirectories:
         (dest1 / "shared").mkdir()
         make_file(src / "shared" / "file.txt", b"data")
         make_file(dest1 / "shared" / "file.txt", b"data")
-        # dest2 has no "shared" at all — file.txt is missing
+        # dest2 has no "shared" at all - file.txt is missing
         assert run(str(src), str(dest1), str(dest2)) == 1
         out = capsys.readouterr().out
         assert f"shared{os.sep}file.txt" in out
@@ -1592,7 +1592,7 @@ class TestEmptyDirectories:
         assert run(str(src), str(dest1), str(dest2)) == 0
 
     def test_three_way_nested_shared_dir_suppressed(self, tmp_path, capsys):
-        """Three-way: nested dir on all sides; file missing from dest2 only — no dir markers."""
+        """Three-way: nested dir on all sides; file missing from dest2 only - no dir markers."""
         src = tmp_path / "src"
         src.mkdir()
         dest1 = tmp_path / "dest1"
@@ -1615,7 +1615,7 @@ class TestEmptyDirectories:
     def test_exclude_all_files_in_shared_dir_gives_match(self, tmp_path):
         """
         -e excludes all differing files in a shared dir; both sides have
-        the dir — result should be a match with no empty-dir noise.
+        the dir - result should be a match with no empty-dir noise.
         """
         src = tmp_path / "src"
         src.mkdir()
@@ -1892,7 +1892,7 @@ class TestSystemExclusions:
             forbidden = dest / forbidden_name
             forbidden.mkdir()
             make_file(forbidden / "junk.txt", b"junk")
-        # All forbidden dirs added to dest — should still match
+        # All forbidden dirs added to dest - should still match
         assert run(str(src), str(dest)) == 0
 
     def test_system_directories_excluded_three_way(self, identical_dirs_three):
@@ -1925,7 +1925,7 @@ class TestOSErrorHandling:
         try:
             result = run(str(src), str(dest))
             # Either 0 (file skipped entirely) or 1 (visible but absent from
-            # dest) — both are acceptable; a crash/exception is not.
+            # dest) - both are acceptable; a crash/exception is not.
             assert result in (0, 1)
         finally:
             unreadable.chmod(0o644)
@@ -2156,7 +2156,7 @@ class TestHashAllBlake3:
     def test_large_file_chunked_correctly(self, tmp_path):
         """A file larger than the 1 MiB chunk size must hash identically to
         a direct in-memory blake3 call on the same bytes."""
-        data = b"x" * (3 << 20)  # 3 MiB — forces multiple chunks
+        data = b"x" * (3 << 20)  # 3 MiB - forces multiple chunks
         f = make_file(tmp_path / "large.bin", data)
         expected = blake3.blake3(data).hexdigest()
         assert hash_one(f, "blake3") == expected
@@ -2461,7 +2461,7 @@ class TestNfcNormalisationEmptyDirs:
     def test_accented_dir_shared_both_sides_no_marker(self, tmp_path, capsys):
         """
         An accented directory present on both sides (one NFD, one NFC) should
-        not generate a spurious empty-dir marker — the dir must be recognised
+        not generate a spurious empty-dir marker - the dir must be recognised
         as shared.
         """
         src = tmp_path / "src"
@@ -2493,7 +2493,7 @@ class TestNfcNormalisationEmptyDirs:
     def test_accented_dir_file_missing_from_dest_no_dir_marker(self, tmp_path, capsys):
         """
         Shared accented directory (NFD on src, NFC on dest), file missing from
-        dest.  Only the file diff should appear — no spurious dir marker.
+        dest.  Only the file diff should appear - no spurious dir marker.
         """
         src = tmp_path / "src"
         src.mkdir()
@@ -2609,7 +2609,7 @@ class TestFuzz:
 
         # Mutate one file in dest
         victim_name, victim_content = rng.choice(candidates)
-        # Produce different content (same or different length — doesn't matter
+        # Produce different content (same or different length - doesn't matter
         # for -f, which hashes)
         new_content = bytes((b ^ 0xFF) for b in victim_content) or b"\x00"
         make_file(dest / victim_name, new_content)
@@ -2687,8 +2687,8 @@ class TestFuzz:
     @pytest.mark.parametrize("seed", SEEDS)
     def test_fuzz_unicode_names_no_crash(self, tmp_path, seed):
         """
-        Random unicode filenames — including accented Latin, CJK, Arabic,
-        emoji, and mixed NFC/NFD — must never cause an unhandled exception.
+        Random unicode filenames - including accented Latin, CJK, Arabic,
+        emoji, and mixed NFC/NFD - must never cause an unhandled exception.
         The exit code is not asserted; survival (no crash) is the guarantee.
         """
         rng = random.Random(seed + 500)
@@ -2822,7 +2822,7 @@ class TestFuzz:
     def test_fuzz_conflicting_duplicates_ignore_mode(self, tmp_path, seed):
         """
         Place the same filename with different content in two subdirectories of
-        src — a conflicting duplicate under -i.  Must exit 2, never crash.
+        src - a conflicting duplicate under -i.  Must exit 2, never crash.
         """
         rng = random.Random(seed + 900)
         src = tmp_path / "src"
@@ -2849,7 +2849,7 @@ class TestFuzz:
             make_file(src / name, content)
             make_file(dest / name, content)
 
-        # Default mode sees different paths — just a mismatch, not a collision.
+        # Default mode sees different paths - just a mismatch, not a collision.
         assert run(str(src), str(dest)) == 1
         # Ignore mode detects the conflicting duplicate and must exit 2.
         assert run("-i", str(src), str(dest)) == 2
@@ -2959,7 +2959,7 @@ class TestMolistForwardSlashes:
         assert "a\\b\\c\\deep.txt" not in content
 
     def test_flat_file_has_no_separator(self, tmp_path, chdir):
-        """A top-level file has no path separator at all — neither / nor \\."""
+        """A top-level file has no path separator at all - neither / nor \\."""
         src = tmp_path / "src"
         src.mkdir()
         make_file(src / "flat.txt", b"data")
@@ -3058,7 +3058,7 @@ class TestMocompare:
         assert run("--mocompare", *[str(t) for t in tsvs]) == 0
 
     def test_three_molists_one_differs(self, dirs_one_differs, chdir):
-        """Three molists where one dir differs — mocompare reports mismatch."""
+        """Three molists where one dir differs - mocompare reports mismatch."""
         src, dest1, dest2 = dirs_one_differs
         run("--molist", str(src), str(dest1), str(dest2))
         tsvs = [chdir / f"molist_{p.name}.tsv" for p in (src, dest1, dest2)]
@@ -3237,7 +3237,7 @@ class TestMocompare:
     def test_mocompare_suppresses_marker_for_dir_present_in_other_tree(self, tmp_path, chdir, capsys):
         """
         src has subdir/info.txt; dest has subdir/ (empty).  Like a live
-        comparison, mocompare must report only the missing file — not a
+        comparison, mocompare must report only the missing file - not a
         spurious 'subdir/' missing-directory line.
         """
         src = tmp_path / "src"
@@ -3355,7 +3355,7 @@ class TestMocompareNfc:
     TSV files written by --molist always store paths in NFC.  --mocompare
     must normalise paths loaded from TSVs too, so that a TSV produced from
     an APFS volume (NFD) compares correctly against one from an exFAT volume
-    (NFC) — the canonical cross-platform use-case.
+    (NFC) - the canonical cross-platform use-case.
     """
 
     def test_mocompare_nfd_vs_nfc_tsv_match(self, tmp_path, chdir):
@@ -3374,7 +3374,7 @@ class TestMocompareNfc:
         tsv_src = chdir / f"molist_{src.name}.tsv"
         tsv_dest = chdir / f"molist_{dest.name}.tsv"
         # Both TSVs store NFC (written by _write_listing), and mocompare
-        # normalises on load — result must be a match.
+        # normalises on load - result must be a match.
         assert run("--mocompare", str(tsv_src), str(tsv_dest)) == 0
 
     def test_mocompare_manually_crafted_nfd_tsv(self, tmp_path, chdir):
@@ -3696,7 +3696,7 @@ class TestDirSetOSErrors:
 
 
 # ---------------------------------------------------------------------------
-# _colourise — TTY colour paths
+# _colourise - TTY colour paths
 # ---------------------------------------------------------------------------
 
 
@@ -3819,7 +3819,7 @@ class TestLoadMolistEdgeCases:
     def test_oserror_reading_tsv_exits(self, tmp_path):
         """An OSError opening the TSV causes a clean SystemExit."""
         ghost = tmp_path / "ghost.tsv"
-        # File does not exist — opening it raises FileNotFoundError (an OSError)
+        # File does not exist - opening it raises FileNotFoundError (an OSError)
         with pytest.raises(SystemExit) as exc:
             triplecheck._load_molist(ghost)
         assert exc.value.code != 0
@@ -3835,7 +3835,7 @@ class TestLoadMolistEdgeCases:
     @pytest.mark.parametrize("bad", ["3.5", "¾", "²", "1_000", " 4", "", "--1"])
     def test_non_decimal_sizes_exit(self, tmp_path, bad):
         """Fractions, superscripts, whitespace and other int()-adjacent
-        values are rejected — only plain decimal digits (and the -1
+        values are rejected - only plain decimal digits (and the -1
         empty-dir marker) are valid sizes."""
         tsv = tmp_path / "bad.tsv"
         tsv.write_text(f"size\tfilepath\n{bad}\tfile.txt\n", encoding="utf-8")
@@ -3905,7 +3905,7 @@ class TestMocompareOutputDetails:
 
 
 # ---------------------------------------------------------------------------
-# diff_sorted — the else branch (b's path sorts before a's current path)
+# diff_sorted - the else branch (b's path sorts before a's current path)
 # ---------------------------------------------------------------------------
 
 
@@ -3928,7 +3928,7 @@ class TestDiffSortedElseBranch:
 
 
 # ---------------------------------------------------------------------------
-# walk_tree — direct unit tests for internal skip branches
+# walk_tree - direct unit tests for internal skip branches
 # (walk_tree is only called in -i / --ignore mode; walk_tree_with_empty_dirs
 #  has identical logic but is a separate function so coverage tracks them separately)
 # ---------------------------------------------------------------------------
