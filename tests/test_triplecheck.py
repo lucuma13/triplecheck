@@ -431,47 +431,94 @@ class TestDiffSorted:
         assert sigils.count(">") == 2
 
 
-class TestRenderGroup:
-    """Unit tests for render_group()."""
+class TestRenderRow:
+    """Unit tests for render_row() and _column_headers()."""
 
-    def test_two_way_group_has_two_lines(self):
+    def test_two_way_row_is_single_line(self, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
         group = [("x", "file.txt"), None]
-        output = triplecheck.render_group(group)
-        assert output.count("\n") == 1  # two lines joined by one newline
+        output = triplecheck.render_row(group, [3, 4])
+        assert "\n" not in output
+        assert output == " ∃    ∄    file.txt"
 
-    def test_three_way_group_has_three_lines(self):
+    def test_three_way_row_is_single_line(self, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
         group = [("x", "file.txt"), ("x", "file.txt"), None]
-        output = triplecheck.render_group(group)
-        assert output.count("\n") == 2
-
-    def test_sigils_present(self):
-        group = [("x", "file.txt"), None]
-        output = triplecheck.render_group(group)
-        assert "<" in output
-        assert ">" in output
-
-    def test_three_way_sigils_present(self):
-        group = [("x", "file.txt"), ("y", "file.txt"), None]
-        output = triplecheck.render_group(group)
-        assert "< " in output
-        assert "> " in output
-        assert ">>" in output
+        output = triplecheck.render_row(group, [5, 5, 5])
+        assert "\n" not in output
+        assert output == "  =      =      ∄    file.txt"
 
     def test_path_in_output(self):
         group = [("x", "photos/img.jpg"), None]
-        output = triplecheck.render_group(group)
+        output = triplecheck.render_row(group, [1, 1])
         assert "photos/img.jpg" in output
 
     def test_missing_symbol_in_output(self):
         group = [("x", "file.txt"), None]
-        output = triplecheck.render_group(group)
+        output = triplecheck.render_row(group, [1, 1])
         assert "∄" in output
 
     def test_match_symbol_in_output(self):
         entry = ("hash", "file.txt")
         group = [entry, entry]
-        output = triplecheck.render_group(group)
+        output = triplecheck.render_row(group, [1, 1])
         assert "=" in output
+
+    def test_headers_strip_common_path_prefix_and_suffix(self):
+        paths = [
+            Path("/Volumes/PRJ_MST01/20260101/A001"),
+            Path("/Volumes/PRJ_BAK01/20260101/A001"),
+            Path("/Volumes/PRJ_BAK02/20260101/A001"),
+        ]
+        assert triplecheck._column_headers(paths) == (["MST01", "BAK01", "BAK02"], False)
+
+    def test_headers_strip_common_underscore_suffix_too(self):
+        paths = [
+            Path("/Volumes/PRJ_2026_MST01_LGG"),
+            Path("/Volumes/PRJ_2026_BAK01_LGG"),
+            Path("/Volumes/PRJ_2026_BAK02_LGG"),
+        ]
+        assert triplecheck._column_headers(paths) == (["MST01", "BAK01", "BAK02"], False)
+
+    def test_headers_different_folders_same_parent(self):
+        paths = [Path("/Volumes/SCRATCH/copyA"), Path("/Volumes/SCRATCH/copyB")]
+        assert triplecheck._column_headers(paths) == (["copyA", "copyB"], False)
+
+    def test_headers_same_folder_different_parent_same_volume(self):
+        paths = [Path("/Volumes/SCRATCH/offload_1/A001"), Path("/Volumes/SCRATCH/offload_2/A001")]
+        assert triplecheck._column_headers(paths) == (["1", "2"], False)
+
+    def test_headers_mocompare_strips_tsv_and_molist_prefix(self):
+        paths = [Path("/work/molist_PRJ_MST01.tsv"), Path("/work/molist_PRJ_BAK01.tsv")]
+        assert triplecheck._column_headers(paths, strip_suffix=True) == (["MST01", "BAK01"], False)
+
+    def test_headers_exact_ten_chars_allowed(self):
+        paths = [Path("/work/1234567890"), Path("/work/abcdefghij")]
+        assert triplecheck._column_headers(paths) == (["1234567890", "abcdefghij"], False)
+
+    def test_headers_strip_common_space_blocks(self):
+        paths = [
+            Path("/Volumes/Project 2026 MST01 Backup"),
+            Path("/Volumes/Project 2026 BAK01 Backup"),
+            Path("/Volumes/Project 2026 BAK02 Backup"),
+        ]
+        assert triplecheck._column_headers(paths) == (["MST01", "BAK01", "BAK02"], False)
+
+    def test_headers_preserve_remaining_spaces_and_underscores(self):
+        paths = [Path("/Volumes/Project 01 Card A"), Path("/Volumes/Project 02 Card B")]
+        assert triplecheck._column_headers(paths) == (["01 Card A", "02 Card B"], False)
+
+    def test_headers_over_ten_chars_fall_back_to_numbers(self):
+        paths = [Path("/Volumes/AlphaDriveOne"), Path("/Volumes/BetaDriveTwo"), Path("/Volumes/GammaDriveThree")]
+        assert triplecheck._column_headers(paths) == (["1", "2", "3"], True)
+
+    def test_headers_nested_short_paths_preserved(self):
+        paths = [Path("/a/b"), Path("/a/b/c")]
+        assert triplecheck._column_headers(paths) == (["b", "b/c"], False)
+
+    def test_headers_normalise_nfc_before_stripping_suffix(self):
+        paths = [Path("/Volumes/MST01/ros\u00e9"), Path("/Volumes/BAK01/rose\u0301")]
+        assert triplecheck._column_headers(paths) == (["MST01", "BAK01"], False)
 
 
 class TestNormaliseAlgorithm:
@@ -546,16 +593,17 @@ class TestFileComparison:
         run(str(f1), str(f2), str(f3))
         assert "match" in capsys.readouterr().out.lower()
 
-    def test_three_way_mismatch_uses_triad_output(self, tmp_path, capsys):
-        """On mismatch the triad sigils < > >> are used, consistent with dir output."""
+    def test_three_way_mismatch_uses_column_output(self, tmp_path, capsys):
+        """On mismatch, column headers and ≠ symbols are printed, consistent with dir output."""
         f1 = make_file(tmp_path / "f1.txt", b"aaa")
         f2 = make_file(tmp_path / "f2.txt", b"bbb")
         f3 = make_file(tmp_path / "f3.txt", b"ccc")
         run(str(f1), str(f2), str(f3))
         out = capsys.readouterr().out
-        assert "<" in out
-        assert ">" in out
-        assert ">>" in out
+        assert "f1.txt" in out
+        assert "f2.txt" in out
+        assert "f3.txt" in out
+        assert out.count("≠") == 3
 
     def test_three_way_two_match_one_differs_triad(self, tmp_path, capsys):
         """When two files match and one differs, = and ≠ symbols appear."""
@@ -1297,18 +1345,16 @@ class TestEdgeCases:
 
 class TestOutputFormatting:
     def test_diff_output_identifies_correct_files(self, different_dirs, capsys):
-        """The diff must name the differing file on both sigil lines."""
+        """The table header names both dirs and the row names the differing file."""
         src, dest = different_dirs
         # different_dirs has 'alpha.txt' with different sizes
         assert run(str(src), str(dest)) == 1
-        captured = capsys.readouterr()
-        assert "< " in captured.out
-        assert "alpha.txt" in captured.out
-        assert "> " in captured.out
-        assert "alpha.txt" in captured.out
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0] == "src  dest"
+        assert "alpha.txt" in lines[1]
 
     def test_diff_output_symbols_two_way(self, different_dirs, capsys):
-        """Both lines should carry the ≠ symbol when neither copy matches."""
+        """Both columns should carry the ≠ symbol when neither copy matches."""
         src, dest = different_dirs
         run(str(src), str(dest))
         captured = capsys.readouterr()
@@ -1317,17 +1363,35 @@ class TestOutputFormatting:
     def test_diff_output_three_way_one_differs(self, dirs_one_differs, capsys):
         """
         Three-way diff where dest2 diverges: src and dest1 should show =,
-        dest2 should show ≠, and all three sigils must appear.
+        dest2 should show ≠, and all three column headers must appear.
         """
         src, dest1, dest2 = dirs_one_differs
         assert run(str(src), str(dest1), str(dest2)) == 1
-        captured = capsys.readouterr()
-        out = captured.out
-        assert "<" in out  # source sigil
-        assert "> " in out  # dest1 sigil (single >)
-        assert ">>" in out  # dest2 sigil
-        assert "=" in out  # at least src and dest1 agree
-        assert "≠" in out  # dest2 differs
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+        assert lines[0] == "src  dest1  dest2"
+        assert "=" in lines[1]
+        assert "≠" in lines[1]
+
+    def test_diff_output_long_names_fall_back_to_numbers_with_legend(self, tmp_path, capsys, monkeypatch):
+        """When derived headers exceed 10 chars, fall back to 1 2 3 with a path legend above."""
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
+        d1 = tmp_path / "AlphaVolumeOne"
+        d2 = tmp_path / "BetaVolumeTwo"
+        d3 = tmp_path / "GammaVolumeThree"
+        for d in (d1, d2, d3):
+            d.mkdir()
+        make_file(d1 / "clip.mov", b"aaa")
+        make_file(d2 / "clip.mov", b"aaa")
+        make_file(d3 / "clip.mov", b"different")
+        assert run(str(d1), str(d2), str(d3)) == 1
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0] == f"1  {d1.resolve()}"
+        assert lines[1] == f"2  {d2.resolve()}"
+        assert lines[2] == f"3  {d3.resolve()}"
+        assert lines[3] == ""
+        assert lines[4] == "1  2  3"
+        assert lines[5] == "=  =  ≠  clip.mov"
 
     def test_diff_output_missing_symbol(self, dirs_missing_file_in_one, capsys):
         """∄ must appear on the dest2 line when a file is absent there."""
@@ -2328,10 +2392,7 @@ class TestEquivalentNames:
         assert list(chdir.iterdir()) == []
 
     def test_listing_file_is_named_in_nfc(self, tmp_path, chdir):
-        """
-        The form a keyboard types, so the saved file can be named on a volume
-        that tells the forms apart.
-        """
+        """The form a keyboard types, so the saved file can be named on a volume that tells the forms apart."""
         root = tmp_path / "rose\u0301"
         root.mkdir()
         make_file(root / "a.txt", b"x")
@@ -2339,10 +2400,7 @@ class TestEquivalentNames:
         assert [f.name for f in chdir.iterdir()] == ["molist_ros\u00e9.tsv"]
 
     def test_roots_spelling_one_name_differently_do_not_share_a_listing_file(self, tmp_path, chdir):
-        """
-        One folder name, composed on one drive and decomposed on the other: two
-        files, neither overwritten.
-        """
+        """One folder name, composed on one drive and decomposed on the other: two files, neither overwritten."""
         first, second = tmp_path / "A" / "rose\u0301", tmp_path / "B" / "ros\u00e9"
         for root, data in ((first, b"from A"), (second, b"from B, longer")):
             root.mkdir(parents=True)
@@ -2401,8 +2459,14 @@ class TestDisplayOrder:
         return src, dest
 
     @staticmethod
-    def shown(out: str, sigil: str) -> list[str]:
-        """The paths on the lines of one side, in the order printed."""
+    def shown_rows(out: str) -> list[str]:
+        """The paths on the table rows (skipping the header), in the order printed."""
+        native = [line.rsplit("  ", 1)[-1] for line in out.splitlines()[1:]]
+        return [path.replace(os.sep, "/") for path in native]
+
+    @staticmethod
+    def shown_diff(out: str, sigil: str) -> list[str]:
+        """The paths on the --diff lines of one side, in the order printed."""
         native = [line.rsplit(" ", 1)[-1] for line in out.splitlines() if line.startswith(f"{sigil} ")]
         return [path.replace(os.sep, "/") for path in native]
 
@@ -2413,12 +2477,12 @@ class TestDisplayOrder:
     def test_triads_follow_the_preferred_order(self, trees, capsys):
         src, dest = trees
         assert run(str(src), str(dest)) == 1
-        assert self.shown(capsys.readouterr().out, "< ") == list(self.EXPECTED)
+        assert self.shown_rows(capsys.readouterr().out) == list(self.EXPECTED)
 
     def test_diff_mode_follows_the_preferred_order(self, trees, capsys):
         src, dest = trees
         assert run("--diff", str(src), str(dest)) == 1
-        assert self.shown(capsys.readouterr().out, "<") == list(self.EXPECTED)
+        assert self.shown_diff(capsys.readouterr().out, "<") == list(self.EXPECTED)
 
     def test_diff_mode_keeps_each_pair_together(self, tmp_path, capsys):
         """A file that differs shows as its '<' line then its '>' line, pairs in the preferred order."""
@@ -2437,7 +2501,7 @@ class TestDisplayOrder:
         (src / "zz_empty").mkdir(parents=True)
         make_file(src / "aa.txt", b"x")
         assert run(str(src), str(dest)) == 1
-        assert self.shown(capsys.readouterr().out, "< ") == ["zz_empty/", "aa.txt"]
+        assert self.shown_rows(capsys.readouterr().out) == ["zz_empty/", "aa.txt"]
 
     def test_native_separators_are_understood(self, monkeypatch):
         """On Windows the listings carry backslashes; the key is taken from the POSIX form."""
@@ -2460,7 +2524,7 @@ class TestDisplayOrder:
         assert run("--molist", str(src), str(dest)) == 0
         capsys.readouterr()
         assert run("--mocompare", str(chdir / "molist_src.tsv"), str(chdir / "molist_dest.tsv")) == 1
-        assert self.shown(capsys.readouterr().out, "< ") == list(self.EXPECTED)
+        assert self.shown_rows(capsys.readouterr().out) == list(self.EXPECTED)
 
     def test_listings_stay_in_code_point_order(self, trees):
         """The merge depends on it: only the output is reordered."""
@@ -3329,15 +3393,16 @@ class TestMocompare:
         assert "match" in capsys.readouterr().out.lower()
 
     def test_mocompare_mismatch_prints_diff_lines(self, different_dirs, chdir, capsys):
-        """A mismatching mocompare prints triad diff lines."""
+        """A mismatching mocompare prints column headers and differing rows."""
         src, dest = different_dirs
         run("--molist", str(src), str(dest))
         tsv_src = chdir / f"molist_{src.name}.tsv"
         tsv_dest = chdir / f"molist_{dest.name}.tsv"
+        capsys.readouterr()
         run("--mocompare", str(tsv_src), str(tsv_dest))
-        out = capsys.readouterr().out
-        assert "<" in out
-        assert ">" in out
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[0] == "src  dest"
+        assert "≠" in lines[1]
 
     def test_mocompare_identifies_missing_file(self, tmp_path, chdir, capsys):
         """A file present in src but absent from dest appears in mocompare output."""
@@ -4195,8 +4260,8 @@ class TestMocompareOutputDetails:
         run("--mocompare", "--diff", str(tsv_src), str(tsv_dest))
         assert "names and sizes" in capsys.readouterr().out.lower()
 
-    def test_mocompare_multiple_diff_groups_separated_by_blank_line(self, tmp_path, chdir, capsys):
-        """When mocompare finds more than one diff group, groups are separated by a blank line."""
+    def test_mocompare_multiple_diff_groups_one_row_each(self, tmp_path, chdir, capsys):
+        """When mocompare finds more than one differing file, each gets one row under the header."""
         src = tmp_path / "src"
         src.mkdir()
         dest = tmp_path / "dest"
@@ -4208,8 +4273,13 @@ class TestMocompareOutputDetails:
         run("--molist", str(src), str(dest))
         tsv_src = chdir / f"molist_{src.name}.tsv"
         tsv_dest = chdir / f"molist_{dest.name}.tsv"
+        capsys.readouterr()
         run("--mocompare", str(tsv_src), str(tsv_dest))
-        assert "\n\n" in capsys.readouterr().out
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 3  # header + alpha.txt + beta.txt
+        assert lines[0] == "src  dest"
+        assert "alpha.txt" in lines[1]
+        assert "beta.txt" in lines[2]
 
 
 # ---------------------------------------------------------------------------

@@ -73,16 +73,12 @@ Check that the destination contains all of the files from the source
 triplecheck --diff "path/to/src" "path/to/dst" | grep "<"
 ```
 
-Output is composed of pairs or triads representing the relationship between the paths (`<`, `>` and `>>` represent the paths provided). In the example below `IMG_0421.mov` exists only in `PRJ_MST01`, while `IMG_0422.mov` exists everywhere but the copy on `PRJ_BAK02` is different to the others.
+Output is a table. In the example below `IMG_0421.mov` exists only in `PRJ_MST01`, while `IMG_0422.mov` exists everywhere but the copy on `PRJ_BAK02` differs from the others.
 ```
 $ triplecheck /Volumes/PRJ_MST01 /Volumes/PRJ_BAK01 /Volumes/PRJ_BAK02
-<  ∃ IMG_0421.mov
->  ∄ IMG_0421.mov
->> ∄ IMG_0421.mov
-
-<  = IMG_0422.mov
->  = IMG_0422.mov
->> ≠ IMG_0422.mov
+MST01  BAK01  BAK02
+  ∃      ∄      ∄    IMG_0421.mov
+  =      =      ≠    IMG_0422.mov
 ```
 
 Two-way comparison with `--diff` offers an alternative output format for those familiar with `diff`. Lines starting with `<` are unique to the first path, `>` lines are unique to the second path:

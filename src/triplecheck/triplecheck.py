@@ -44,6 +44,7 @@ import argparse
 import importlib.metadata
 import itertools
 import os
+import re
 import sys
 import unicodedata
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -124,8 +125,7 @@ ALGORITHM_ALIASES = {
     "crc32c": "crc32c",
 }
 
-# Sigils and their labels, indexed by argument position.
-SIGILS = ["<", ">", ">>"]
+# Fallback column headers and tree labels, indexed by argument position.
 LABELS = ["source", "dest1", "dest2"]
 
 # Numeric limits used in CLI validation and TSV parsing.
@@ -133,6 +133,8 @@ _TWO_WAY = 2  # --diff is only defined for two-way comparisons
 _MIN_PATHS = 2  # minimum number of paths for a comparison
 _MAX_PATHS = 3  # maximum number of paths for a comparison
 _TSV_COLS = 2  # every molist TSV row has exactly 2 tab-separated columns
+_MAX_HEADER_LEN = 10  # max width of a derived column header before falling back to 1, 2, 3
+_BLOCK_SPLIT = re.compile(r"([_ ])")
 
 
 # ---------------------------------------------------------------------------
@@ -614,25 +616,61 @@ def _symbol(entry: Entry | None, group: Group) -> str:
     return "=" if matches_another else "≠"
 
 
-def render_group(group: Group) -> str:
+def _strip_common_edges(seqs: list[list[str]], *, min_keep: int = 0) -> list[list[str]]:
+    """Strip the longest common prefix and suffix shared by every sequence in `seqs`."""
+    while min(len(s) for s in seqs) > min_keep and len({s[0] for s in seqs}) == 1:
+        seqs = [s[1:] for s in seqs]
+    while min(len(s) for s in seqs) > min_keep and len({s[-1] for s in seqs}) == 1:
+        seqs = [s[:-1] for s in seqs]
+    return seqs
+
+
+def _strip_common_blocks(names: list[str]) -> list[str]:
+    """Strip common leading/trailing blocks separated by `_` or spaces, preserving remaining separators."""
+    tokens = [_BLOCK_SPLIT.split(name) for name in names]
+    while min(len(t) for t in tokens) > 1 and len({t[0] for t in tokens}) == 1:
+        tokens = [t[2:] for t in tokens]
+    while min(len(t) for t in tokens) > 1 and len({t[-1] for t in tokens}) == 1:
+        tokens = [t[:-2] for t in tokens]
+    return ["".join(t) for t in tokens]
+
+
+def _column_headers(paths: Sequence[Path], *, strip_suffix: bool = False) -> tuple[list[str], bool]:
     """
-    Render one diff group as a triad of lines, e.g.:
+    Derive short column headers from `paths`, returning (headers, is_fallback).
 
-        <  = photos/img_001.jpg
-        >  = photos/img_001.jpg
-        >> ∄ photos/img_001.jpg
+    Strips the common path prefix and suffix across the compared paths, then
+    strips common `_`- or space-separated blocks when each result is a single
+    segment. If every derived header is non-empty, unique, and at most
+    `_MAX_HEADER_LEN` characters, returns them directly; otherwise falls back
+    to `1`, `2`, `3`, ... so the caller can print a path legend above the table.
+    """
+    part_lists = [[_nfc(part) for part in (p.with_suffix("") if strip_suffix else p).parts] for p in paths]
+    core = _strip_common_edges(part_lists, min_keep=1)
+    names = ["/".join(parts) for parts in core]
+    if all("/" not in name for name in names):
+        names = _strip_common_blocks(names)
+    if all(1 <= len(h) <= _MAX_HEADER_LEN for h in names) and len(set(names)) == len(names):
+        return names, False
+    return [str(i) for i in range(1, len(paths) + 1)], True
 
-    Lines with ∄ are coloured red; lines with ≠ are coloured orange.
-    Colour follows supports_color: off when stdout is not a TTY or NO_COLOR is set.
+
+def render_row(group: Group, widths: Sequence[int]) -> str:
+    """
+    Render one diff group as a single aligned row, e.g.:
+
+          =      =      ≠    photos/img_001.jpg
+
+    Each symbol is centred in its column width. Symbols with ∄ are coloured
+    red; symbols with ≠ are coloured orange. Colour follows supports_color: off
+    when stdout is not a TTY or NO_COLOR is set.
     """
     display_path = next(e[1] for e in group if e is not None)
-    lines = []
-    for i, entry in enumerate(group):
-        sigil = SIGILS[i]
+    cells = []
+    for entry, width in zip(group, widths, strict=True):
         symbol = _symbol(entry, group)
-        line = f"{sigil:<2} {symbol} {display_path}"
-        lines.append(_colourise(line, symbol))
-    return "\n".join(lines)
+        cells.append(_colourise(symbol.center(width), symbol))
+    return f"{'  '.join(cells)}  {display_path}"
 
 
 # ---------------------------------------------------------------------------
@@ -666,11 +704,6 @@ def cmd_save(
         return 2
     used: set[str] = set()
     for path, listing in zip(paths, listings, strict=True):
-        # Same-named roots (e.g. "photos" on two drives) must not clobber each
-        # other's TSV: suffix repeated names within this invocation. The name is
-        # NFC, like the paths inside: it is the form a keyboard types, so the
-        # file can be named on a volume that tells the forms apart, and two
-        # roots spelling one name differently count as repeats.
         base = _nfc(path.name)
         name, n = base, 1
         while name in used:
@@ -734,13 +767,18 @@ def _print_ident_dupes_note(all_ident: list[list[str]]) -> None:
         print(f"  👯 Duplicate files were found ({names}) but...")
 
 
-def _print_groups(groups: Sequence[Group]) -> None:
+def _print_groups(groups: Sequence[Group], paths: Sequence[Path], *, strip_suffix: bool = False) -> None:
+    headers, is_fallback = _column_headers(paths, strip_suffix=strip_suffix)
+    widths = [len(h) for h in headers]
     write = sys.stdout.write
+    if is_fallback:
+        for num, path in zip(headers, paths, strict=True):
+            write(f"{num}  {path}\n")
+        write("\n")
+    write("  ".join(headers) + "\n")
     ordered = sorted(groups, key=lambda group: _display_order(next(e[1] for e in group if e is not None)))
-    for i, group in enumerate(ordered):
-        write(render_group(group) + "\n")
-        if i < len(groups) - 1:
-            write("\n")
+    for group in ordered:
+        write(render_row(group, widths) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -765,7 +803,7 @@ def cmd_compare_files(paths: list[Path], algo: str) -> int:
     key = names[0] if len(set(names)) == 1 else " / ".join(names)
     group = [(h, key) for h in hashes]
     print()
-    print(render_group(group))
+    _print_groups([group], paths)
     print()
     return 1
 
@@ -813,7 +851,7 @@ def _render_triad_mode(
         _print_match([p.name for p in paths], args.full)
         return 0
 
-    _print_groups(groups)
+    _print_groups(groups, paths)
     return 1
 
 
@@ -966,7 +1004,7 @@ def cmd_mocompare(paths: list[Path], args: argparse.Namespace) -> int:
         _print_match(names, full=is_hash)
         return 0
 
-    _print_groups(groups)
+    _print_groups(groups, paths, strip_suffix=True)
     return 1
 
 
