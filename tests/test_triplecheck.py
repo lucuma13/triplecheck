@@ -1972,6 +1972,8 @@ class TestSystemExclusions:
             ".Spotlight-V100",
             ".fseventsd",
             ".DocumentRevisions-V100",
+            ".TemporaryItems",
+            "lost+found",
         ):
             forbidden = dest / forbidden_name
             forbidden.mkdir()
@@ -4208,8 +4210,10 @@ class TestUnreadableFoldersOnDisk:
         src, dest = shut(0o000)
         assert run("-e", "shut/", str(src), str(dest)) == 0
 
-    def test_folder_triplecheck_never_opens(self, shut):
-        src, dest = shut(0o000, name=".Trashes")
+    @pytest.mark.parametrize("name", [".Trashes", ".TemporaryItems", "lost+found"])
+    def test_folder_triplecheck_never_opens(self, shut, name):
+        """OS junk that a volume keeps shut."""
+        src, dest = shut(0o000, name=name)
         assert run(str(src), str(dest)) == 0
 
 

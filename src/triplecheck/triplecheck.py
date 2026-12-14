@@ -117,6 +117,8 @@ EXCLUDED_DIR_PARTS = frozenset(
         ".Spotlight-V100",
         ".fseventsd",
         ".DocumentRevisions-V100",
+        ".TemporaryItems",
+        "lost+found",
     }
 )
 
