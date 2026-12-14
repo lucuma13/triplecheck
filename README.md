@@ -7,7 +7,7 @@
 [![CI](https://github.com/lucuma13/triplecheck/actions/workflows/ci.yml/badge.svg)](https://github.com/lucuma13/triplecheck/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/lucuma13/triplecheck/graph/badge.svg?token=AJWXWV3EOX)](https://codecov.io/gh/lucuma13/triplecheck)
 
-`triplecheck` is a two- and three-way file and directory comparison tool:
+`triplecheck` is a file and directory comparison tool:
 * For files it compares their hashes.
 * For directories, it either compares the hashes of every file (full comparison mode), or compares file names and sizes (default). And it contains an optional `-i` flag to ignore folder structure and focus exclusively on files (useful if directories have been nested, moved around or renamed in one of your copies).
 
@@ -51,7 +51,7 @@ Compare two files:
 triplecheck "path/to/file1" "path/to/file2"
 ```
 
-Compare two (or three) directories:
+Compare two or more directories:
 
 ```bash
 triplecheck "path/to/dir1" "path/to/dir2" "path/to/dir3"         # metadata-only comparison (filenames and file sizes)
@@ -60,7 +60,7 @@ triplecheck -i "path/to/dir1" "path/to/dir2"                     # ignore folder
 triplecheck -e "*.mhl" -e "*.txt" "path/to/dir1" "path/to/dir2"  # exclude .mhl and .txt files
 ```
 
-Compare two (or three) directories on different machines:
+Compare two or more directories on different machines:
 
 ```bash
 triplecheck --molist "path/to/local/dir1"                        # creates "molist_dir1.tsv"

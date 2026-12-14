@@ -5,7 +5,7 @@ requires = [ "hatchling" ]
 [project]
 name = "triplecheck"
 version = "2.1.0"
-description = "Two- or three-way comparison tool for files and directories"
+description = "Comparison tool for files and directories"
 readme = "README.md"
 keywords = [
   "backup-verification",

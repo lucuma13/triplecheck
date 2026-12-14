@@ -1101,15 +1101,10 @@ class TestCLI:
         src, _ = identical_dirs
         assert run("--molist", str(src)) == 0
 
-    def test_four_args_rejected(self, tmp_path):
-        dirs = []
-        for name in ("a", "b", "c", "d"):
-            d = tmp_path / name
-            d.mkdir()
-            dirs.append(str(d))
+    def test_flags_without_paths_rejected(self):
         with pytest.raises(SystemExit) as exc:
-            run(*dirs)
-        assert exc.value.code != 0
+            run("-f")
+        assert exc.value.code == 2
 
     def test_same_path_twice_exits_nonzero(self, identical_dirs):
         src, _ = identical_dirs
@@ -4119,6 +4114,14 @@ class TestColourise:
         assert result == f"{triplecheck.ORANGE}some line{triplecheck.RESET}"
 
     @pytest.mark.usefixtures("colour")
+    def test_secondary_match_group_orange(self):
+        assert triplecheck._colourise("=₂", "=₂") == f"{triplecheck.ORANGE}=₂{triplecheck.RESET}"
+
+    @pytest.mark.usefixtures("colour")
+    def test_primary_match_group_unchanged(self):
+        assert triplecheck._colourise("=₁", "=₁") == "=₁"
+
+    @pytest.mark.usefixtures("colour")
     def test_other_symbol_unchanged(self):
         assert triplecheck._colourise("some line", "=") == "some line"
 
@@ -4298,6 +4301,94 @@ class TestMocompareOutputDetails:
         assert lines[0] == "src  dest"
         assert "alpha.txt" in lines[1]
         assert "beta.txt" in lines[2]
+
+
+# ---------------------------------------------------------------------------
+# N-way comparison (4+ paths) and subscripted equivalence classes
+# ---------------------------------------------------------------------------
+
+
+class TestNWay:
+    def test_four_dirs_match(self, tmp_path):
+        dirs = [tmp_path / f"d{i}" for i in range(1, 5)]
+        for d in dirs:
+            d.mkdir()
+            make_file(d / "clip.mov", b"same")
+        assert run(*[str(d) for d in dirs]) == 0
+
+    def test_four_dirs_single_outlier_uses_plain_equals(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
+        dirs = [tmp_path / f"D{i}" for i in range(1, 5)]
+        for d, data in zip(dirs, (b"aaa", b"aaa", b"aaa", b"different"), strict=True):
+            d.mkdir()
+            make_file(d / "clip.mov", data)
+        assert run(*[str(d) for d in dirs]) == 1
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == ["D1  D2  D3  D4", "=   =   =   ≠   clip.mov"]
+
+    def test_four_dirs_two_matching_groups_use_subscripts(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
+        dirs = [tmp_path / f"D{i}" for i in range(1, 5)]
+        for d, data in zip(dirs, (b"aaa", b"aaa", b"bbbbb", b"bbbbb"), strict=True):
+            d.mkdir()
+            make_file(d / "split.mov", data)
+        assert run(*[str(d) for d in dirs]) == 1
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == ["D1  D2  D3  D4", "=₁  =₁  =₂  =₂  split.mov"]
+
+    def test_six_dirs_subscripts_outlier_and_missing(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
+        dirs = [tmp_path / f"D{i}" for i in range(1, 7)]
+        for d in dirs:
+            d.mkdir()
+        for d, data in zip(dirs[:5], (b"aaa", b"aaa", b"bbbbb", b"bbbbb", b"ccccccc"), strict=True):
+            make_file(d / "mix.mov", data)
+        assert run(*[str(d) for d in dirs]) == 1
+        lines = capsys.readouterr().out.splitlines()
+        assert lines == ["D1  D2  D3  D4  D5  D6", "=₁  =₁  =₂  =₂  ≠   ∄   mix.mov"]
+
+    def test_four_dirs_fallback_numbers_widen_for_subscripts(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
+        names = ("AlphaVolumeOne", "BetaVolumeTwo", "GammaVolumeThree", "DeltaVolumeFour")
+        dirs = [tmp_path / name for name in names]
+        for d, data in zip(dirs, (b"aaa", b"aaa", b"bbbbb", b"bbbbb"), strict=True):
+            d.mkdir()
+            make_file(d / "split.mov", data)
+        assert run(*[str(d) for d in dirs]) == 1
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[:4] == [f"{i}  {d.resolve()}" for i, d in enumerate(dirs, start=1)]
+        assert lines[4] == ""
+        assert lines[5] == "1   2   3   4"
+        assert lines[6] == "=₁  =₁  =₂  =₂  split.mov"
+
+    def test_four_files(self, tmp_path, capsys, monkeypatch):
+        monkeypatch.setattr(triplecheck, "supports_color", lambda stream: False)
+        files = [
+            make_file(tmp_path / f"f{i}.bin", data) for i, data in enumerate((b"aa", b"aa", b"bb", b"bb"), start=1)
+        ]
+        assert run(*[str(f) for f in files]) == 1
+        out = capsys.readouterr().out
+        assert "=₁" in out
+        assert "=₂" in out
+
+    def test_four_way_mocompare(self, tmp_path, chdir):
+        dirs = [tmp_path / f"D{i}" for i in range(1, 5)]
+        for d in dirs:
+            d.mkdir()
+            make_file(d / "clip.mov", b"same")
+        assert run("--molist", *[str(d) for d in dirs]) == 0
+        tsvs = [chdir / f"molist_{d.name}.tsv" for d in dirs]
+        assert run("--mocompare", *[str(t) for t in tsvs]) == 0
+
+    def test_four_way_duplicate_warning_labels_dest3(self, tmp_path, capsys):
+        dirs = [tmp_path / f"D{i}" for i in range(1, 5)]
+        for d in dirs:
+            d.mkdir()
+            make_file(d / "a.txt", b"same")
+        (dirs[3] / "sub").mkdir()
+        make_file(dirs[3] / "sub" / "a.txt", b"different")
+        assert run("-i", *[str(d) for d in dirs]) == 2
+        assert "dest3" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

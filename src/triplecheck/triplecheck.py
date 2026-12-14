@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-`triplecheck` is a two- and three-way file and directory comparison tool:
+`triplecheck` is a file and directory comparison tool:
 * For files it compares their hashes.
 * For directories, it either compares the hashes of every file (full comparison mode),
  or compares file names and sizes (default). And it contains an optional `-i` flag to
@@ -15,7 +15,7 @@ Compare two files:
 triplecheck "path/to/file1" "path/to/file2"
 ```
 
-Compare two (or three) directories:
+Compare two or more directories:
 
 ```bash
 triplecheck "path/to/dir1" "path/to/dir2" "path/to/dir3"         # metadata-only comparison
@@ -24,7 +24,7 @@ triplecheck -i "path/to/dir1" "path/to/dir2"                     # ignore folder
 triplecheck -e "*.mhl" -e "*.txt" "path/to/dir1" "path/to/dir2"  # exclude .mhl and .txt files
 ```
 
-Compare two (or three) directories on different machines:
+Compare two or more directories on different machines:
 
 ```bash
 triplecheck --molist "path/to/local/dir1"                           # creates "molist_dir1.tsv"
@@ -47,6 +47,7 @@ import os
 import re
 import sys
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
@@ -125,16 +126,18 @@ ALGORITHM_ALIASES = {
     "crc32c": "crc32c",
 }
 
-# Fallback column headers and tree labels, indexed by argument position.
-LABELS = ["source", "dest1", "dest2"]
-
 # Numeric limits used in CLI validation and TSV parsing.
 _TWO_WAY = 2  # --diff is only defined for two-way comparisons
 _MIN_PATHS = 2  # minimum number of paths for a comparison
-_MAX_PATHS = 3  # maximum number of paths for a comparison
 _TSV_COLS = 2  # every molist TSV row has exactly 2 tab-separated columns
 _MAX_HEADER_LEN = 10  # max width of a derived column header before falling back to 1, 2, 3
 _BLOCK_SPLIT = re.compile(r"([_ ])")
+_SUBSCRIPTS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+
+
+def _label(index: int) -> str:
+    """Human label for the path at argument position `index`."""
+    return "source" if index == 0 else f"dest{index}"
 
 
 # ---------------------------------------------------------------------------
@@ -486,7 +489,7 @@ def list_full(  # noqa: PLR0913, PLR0917
 # ---------------------------------------------------------------------------
 def diff_three(listings: Sequence[Listing]) -> Generator[Group, None, None]:
     """
-    N-way sorted merge diff (N = 2 or 3).
+    N-way sorted merge diff (N >= 2).
 
     Each listing is a sorted list of (value, path) tuples. Yields one group per
     unique path that differs across listings: a list of N entries, each either
@@ -586,34 +589,36 @@ def _display_order(path: str) -> tuple[Any, ...]:
 
 
 # ---------------------------------------------------------------------------
-# Rendering a diff group as a triad
+# Rendering a diff group as a table row
 # ---------------------------------------------------------------------------
 def _colourise(line: str, symbol: str) -> str:
     """Wrap line in an ANSI colour based on its symbol, when stdout takes colour (TTY, NO_COLOR, FORCE_COLOR)."""
     if supports_color(sys.stdout):
         if symbol == "∄":
             return f"{RED}{line}{RESET}"
-        if symbol == "≠":
+        if symbol == "≠" or (symbol.startswith("=") and symbol not in ("=", "=₁")):
             return f"{ORANGE}{line}{RESET}"
     return line
 
 
-def _symbol(entry: Entry | None, group: Group) -> str:
+def _symbols(group: Group) -> list[str]:
     """
-    Return the comparison symbol for one entry within a group.
+    Return the comparison symbol for each entry within `group`.
 
-      =   present and matches at least one other present entry
-      ≠   present but doesn't match the other present entries
-      ∃   present (single instance)
-      ∄   missing
+      =        present and matches at least one other entry (single matching group)
+      =₁, =₂   present in one of 2+ distinct matching groups (N >= 4)
+      ≠        present but doesn't match any other present entry
+      ∃        present (single instance)
+      ∄        missing
     """
-    if entry is None:
-        return "∄"
-    present_values = [e[0] for e in group if e is not None]
-    if len(present_values) == 1:
-        return "∃"
-    matches_another = sum(1 for v in present_values if v == entry[0]) > 1
-    return "=" if matches_another else "≠"
+    counts = Counter(e[0] for e in group if e is not None)
+    if len(counts) == 1 and next(iter(counts.values())) == 1:
+        return ["∄" if e is None else "∃" for e in group]
+    multi = [v for v, n in counts.items() if n > 1]
+    if len(multi) <= 1:
+        return ["∄" if e is None else ("=" if counts[e[0]] > 1 else "≠") for e in group]
+    rank = {v: f"={str(i).translate(_SUBSCRIPTS)}" for i, v in enumerate(multi, start=1)}
+    return ["∄" if e is None else rank.get(e[0], "≠") for e in group]
 
 
 def _strip_common_edges(seqs: list[list[str]], *, min_keep: int = 0) -> list[list[str]]:
@@ -655,21 +660,20 @@ def _column_headers(paths: Sequence[Path], *, strip_suffix: bool = False) -> tup
     return [str(i) for i in range(1, len(paths) + 1)], True
 
 
-def render_row(group: Group, widths: Sequence[int]) -> str:
+def render_row(group: Group, widths: Sequence[int], symbols: Sequence[str] | None = None) -> str:
     """
     Render one diff group as a single aligned row, e.g.:
 
           =      =      ≠    photos/img_001.jpg
 
     Each symbol is centred in its column width. Symbols with ∄ are coloured
-    red; symbols with ≠ are coloured orange. Colour follows supports_color: off
-    when stdout is not a TTY or NO_COLOR is set.
+    red; symbols with ≠ (or secondary matching groups =₂, =₃, ...) are coloured
+    orange. Colour follows supports_color: off when stdout is not a TTY or
+    NO_COLOR is set.
     """
     display_path = next(e[1] for e in group if e is not None)
-    cells = []
-    for entry, width in zip(group, widths, strict=True):
-        symbol = _symbol(entry, group)
-        cells.append(_colourise(symbol.center(width), symbol))
+    row_symbols = _symbols(group) if symbols is None else symbols
+    cells = [_colourise(symbol.center(width), symbol) for symbol, width in zip(row_symbols, widths, strict=True)]
     return f"{'  '.join(cells)}  {display_path}"
 
 
@@ -769,23 +773,24 @@ def _print_ident_dupes_note(all_ident: list[list[str]]) -> None:
 
 def _print_groups(groups: Sequence[Group], paths: Sequence[Path], *, strip_suffix: bool = False) -> None:
     headers, is_fallback = _column_headers(paths, strip_suffix=strip_suffix)
-    widths = [len(h) for h in headers]
+    ordered = sorted(groups, key=lambda group: _display_order(next(e[1] for e in group if e is not None)))
+    rows_symbols = [_symbols(group) for group in ordered]
+    widths = [max(len(h), *(len(syms[i]) for syms in rows_symbols)) for i, h in enumerate(headers)]
     write = sys.stdout.write
     if is_fallback:
         for num, path in zip(headers, paths, strict=True):
             write(f"{num}  {path}\n")
         write("\n")
-    write("  ".join(headers) + "\n")
-    ordered = sorted(groups, key=lambda group: _display_order(next(e[1] for e in group if e is not None)))
-    for group in ordered:
-        write(render_row(group, widths) + "\n")
+    write("  ".join(h.center(w) for h, w in zip(headers, widths, strict=True)).rstrip() + "\n")
+    for group, syms in zip(ordered, rows_symbols, strict=True):
+        write(render_row(group, widths, syms) + "\n")
 
 
 # ---------------------------------------------------------------------------
 # Top-level commands
 # ---------------------------------------------------------------------------
 def cmd_compare_files(paths: list[Path], algo: str) -> int:
-    """Two- or three-way file hash comparison using triad rendering."""
+    """Multi-way file hash comparison."""
     try:
         sizes = [p.stat().st_size for p in paths]
     except OSError as e:
@@ -819,7 +824,7 @@ def _render_diff_mode(
     if len(paths) != _TWO_WAY:
         sys.exit(fail("--diff only supports a 2-way comparison"))
     for i, _p in enumerate(paths):
-        _print_dupe_warnings(LABELS[i], all_ident[i], all_conflict[i], args.full)
+        _print_dupe_warnings(_label(i), all_ident[i], all_conflict[i], args.full)
     if any(all_conflict):
         print("\n🛑 Comparison incomplete due to conflicting duplicates (see warnings above).\n")
         return 2
@@ -830,16 +835,16 @@ def _render_diff_mode(
     return rc
 
 
-def _render_triad_mode(
+def _render_table_mode(
     listings: list[Listing],
     paths: list[Path],
     all_ident: list[list[str]],
     all_conflict: list[list[str]],
     args: argparse.Namespace,
 ) -> int:
-    """Render triad (non-diff) output for a two- or three-way comparison."""
+    """Render table (non-diff) output for a multi-way comparison."""
     for i, _p in enumerate(paths):
-        _print_dupe_warnings(LABELS[i], all_ident[i], all_conflict[i], args.full)
+        _print_dupe_warnings(_label(i), all_ident[i], all_conflict[i], args.full)
 
     if any(all_conflict):
         print("\n🛑 Comparison incomplete due to conflicting duplicates (see warnings above).\n")
@@ -856,14 +861,14 @@ def _render_triad_mode(
 
 
 def cmd_compare_dirs(paths: list[Path], args: argparse.Namespace) -> int:
-    """Two- or three-way directory comparison."""
+    """Directory comparison."""
     exclude = _exclude_matcher(args)
 
     # Pre-compute dir sets for each root so each listing can suppress
     # empty-dir markers for directories that exist in any other tree.
     surveys = [_survey(str(p), args.appledouble, exclude) for p in paths]
     dir_sets = [dirs for dirs, _equivalent in surveys]
-    labels = [p.name for p in paths] if args.molist else LABELS
+    labels = [p.name for p in paths] if args.molist else [_label(i) for i in range(len(paths))]
     verdict = "No listings saved" if args.molist else "Comparison not run"
     found = [(label, equivalent) for label, (_dirs, equivalent) in zip(labels, surveys, strict=False)]
     if _refuse_equivalent_names(found, verdict):
@@ -889,7 +894,7 @@ def cmd_compare_dirs(paths: list[Path], args: argparse.Namespace) -> int:
     if args.diff:
         return _render_diff_mode(listings, paths, all_ident, all_conflict, args)
 
-    return _render_triad_mode(listings, paths, all_ident, all_conflict, args)
+    return _render_table_mode(listings, paths, all_ident, all_conflict, args)
 
 
 # ---------------------------------------------------------------------------
@@ -982,7 +987,7 @@ def _suppress_shared_empty_dirs(listings: list[Listing]) -> list[Listing]:
 
 
 def cmd_mocompare(paths: list[Path], args: argparse.Namespace) -> int:
-    """Compare two or three molist TSV files using the same diff machinery."""
+    """Compare molist TSV files using the same diff machinery."""
     loaded = [_load_molist(p) for p in paths]
     modes = {is_hash for _lst, is_hash in loaded}
     if len(modes) > 1:
@@ -1056,10 +1061,10 @@ def _dispatch_mocompare(resolved: list[Path], args: argparse.Namespace) -> int:
 
 def _run(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        description="Two- or three-way comparison tool for files and directories",
+        description="Comparison tool for files and directories",
     )
 
-    p.add_argument("paths", nargs="*", metavar="path", help="two or three files or directories to compare")
+    p.add_argument("paths", nargs="*", metavar="path", help="two or more files or directories to compare")
     p.add_argument(
         "-i",
         "--ignore",
@@ -1082,7 +1087,7 @@ def _run(argv: list[str] | None = None) -> int:
         action="store_true",
         help="save listing TSV(s) to the current directory (sizes, or hashes with -f)",
     )
-    p.add_argument("--mocompare", action="store_true", help="compare two or three molist TSV files saved by --molist")
+    p.add_argument("--mocompare", action="store_true", help="compare two or more molist TSV files saved by --molist")
     p.add_argument("--version", action="version", version=__version__)
 
     raw_argv = list(argv if argv is not None else sys.argv[1:])
@@ -1108,8 +1113,8 @@ def _run(argv: list[str] | None = None) -> int:
     if len(raw_paths) == 1:
         if not args.molist:
             sys.exit(fail("at least two paths are required for a comparison: --molist saves a listing from one"))
-    elif len(raw_paths) < _MIN_PATHS or len(raw_paths) > _MAX_PATHS:
-        sys.exit(fail("provide two or three paths to compare, or one with --molist"))
+    elif len(raw_paths) < _MIN_PATHS:
+        sys.exit(fail("provide at least two paths to compare, or one with --molist"))
 
     resolved = _resolve_existing(raw_paths)
 
