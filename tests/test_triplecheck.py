@@ -1141,13 +1141,31 @@ class TestCLI:
             run(str(file_a), str(d))
         assert exc.value.code != 0
 
-    def test_nonexistent_path_exits_nonzero(self, tmp_path):
+    def test_nonexistent_path_exits_nonzero(self, tmp_path, capsys):
         real = tmp_path / "real"
         real.mkdir()
         ghost = tmp_path / "ghost"  # does not exist
         with pytest.raises(SystemExit) as exc:
             run(str(real), str(ghost))
-        assert exc.value.code != 0
+        assert exc.value.code == 2
+        assert "not found" in capsys.readouterr().err
+
+    def test_two_nonexistent_paths_report_not_found(self, tmp_path, capsys):
+        ghost1 = tmp_path / "ghost1"
+        ghost2 = tmp_path / "ghost2"
+        with pytest.raises(SystemExit) as exc:
+            run(str(ghost1), str(ghost2))
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "not found" in err
+        assert "same type" not in err
+
+    def test_molist_single_nonexistent_path_reports_not_found(self, tmp_path, capsys):
+        ghost = tmp_path / "ghost"
+        with pytest.raises(SystemExit) as exc:
+            run("--molist", str(ghost))
+        assert exc.value.code == 2
+        assert "not found" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

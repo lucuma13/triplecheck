@@ -66,7 +66,7 @@ from mhl_suite.cli.toolkit import (
     interrupted,
     log_warning,
 )
-from mhl_suite.osutils import supports_color, unreadable_message
+from mhl_suite.osutils import not_found_message, supports_color, unreadable_message
 from mhl_suite.sorting import sort_key
 
 from triplecheck.update_checker import run_with_update_check
@@ -1022,9 +1022,17 @@ def _exclude_matcher(args: argparse.Namespace) -> "PathSpec | None":
     return exclude_spec(args.exclude)
 
 
-def _molist_single(path_str: str, args: argparse.Namespace) -> int:
+def _resolve_existing(raw_paths: Sequence[str]) -> list[Path]:
+    """Resolve each CLI path and exit cleanly on the first one that does not exist."""
+    resolved = [Path(rp).resolve() for rp in raw_paths]
+    for rp, res in zip(raw_paths, resolved, strict=True):
+        if not res.exists():
+            sys.exit(fail(not_found_message(rp)))
+    return resolved
+
+
+def _molist_single(p_resolved: Path, args: argparse.Namespace) -> int:
     """Save a listing for the single-path --molist form."""
-    p_resolved = Path(path_str).resolve()
     if not p_resolved.is_dir():
         sys.exit(fail("--molist requires directory paths"))
     exclude = _exclude_matcher(args)
@@ -1100,12 +1108,13 @@ def _run(argv: list[str] | None = None) -> int:
     if len(raw_paths) == 1:
         if not args.molist:
             sys.exit(fail("at least two paths are required for a comparison: --molist saves a listing from one"))
-        return _molist_single(raw_paths[0], args)
-
-    if len(raw_paths) < _MIN_PATHS or len(raw_paths) > _MAX_PATHS:
+    elif len(raw_paths) < _MIN_PATHS or len(raw_paths) > _MAX_PATHS:
         sys.exit(fail("provide two or three paths to compare, or one with --molist"))
 
-    resolved = [Path(rp).resolve() for rp in raw_paths]
+    resolved = _resolve_existing(raw_paths)
+
+    if len(resolved) == 1:
+        return _molist_single(resolved[0], args)
 
     if args.mocompare:
         return _dispatch_mocompare(resolved, args)
