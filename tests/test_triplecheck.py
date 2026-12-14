@@ -1703,6 +1703,39 @@ class TestEmptyDirectories:
             (d / "empty").mkdir()
         assert run(str(src), str(dest1), str(dest2)) == 0
 
+    @pytest.mark.parametrize("full", [(), ("-f",)], ids=["sizes", "hashes"])
+    def test_listings_saved_together_keep_the_empty_dirs_they_share(self, tmp_path, chdir, full):
+        """
+        A saved listing holds what one made on its own does. Left out of it for
+        being in the other tree too, an empty folder was no longer missed in a
+        tree without it.
+        """
+        a, b, bare = (tmp_path / name for name in ("a", "b", "bare"))
+        for d in (a, b, bare):
+            d.mkdir()
+            make_file(d / "clip.mov", b"data")
+        for d in (a, b):
+            (d / "empty").mkdir()
+            (d / "half").mkdir()  # left empty in a
+        make_file(b / "half" / "notes.txt", b"x")
+        tsv_a, tsv_b, tsv_bare = (chdir / f"molist_{name}.tsv" for name in ("a", "b", "bare"))
+
+        assert run("--molist", *full, str(a), str(b), str(bare)) == 0
+        together = tsv_a.read_text(encoding="utf-8")
+        marker = "" if full else "-1"
+        assert f"{marker}\tempty/\n" in together
+        assert f"{marker}\thalf/\n" in together
+        assert f"{marker}\tempty/\n" in tsv_b.read_text(encoding="utf-8")
+        assert run("--molist", *full, str(a)) == 0
+        assert tsv_a.read_text(encoding="utf-8") == together
+
+        # Compared, the folder is missed in the tree without it...
+        assert run("--mocompare", str(tsv_a), str(tsv_bare)) == 1
+        # ...and where both trees have it, it is no difference for being empty: as when the trees are compared.
+        (b / "half" / "notes.txt").unlink()
+        assert run("--molist", *full, str(a), str(b)) == 0
+        assert run("--mocompare", str(tsv_a), str(tsv_b)) == 0
+
     def test_three_way_nested_shared_dir_suppressed(self, tmp_path, capsys):
         """Three-way: nested dir on all sides; file missing from dest2 only - no dir markers."""
         src = tmp_path / "src"

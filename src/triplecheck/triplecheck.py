@@ -1037,7 +1037,7 @@ def cmd_compare_dirs(paths: Sequence[Target], args: argparse.Namespace) -> int:
     all_conflict: list[list[str]] = []
 
     for i, (_dirs, _equivalent, listing) in enumerate(reads):
-        other_dirs = set().union(*(dir_sets[j] for j in range(len(paths)) if j != i))
+        other_dirs = None if args.molist else set().union(*(dir_sets[j] for j in range(len(paths)) if j != i))
         lst, ident, conflict = listing(other_dirs)
         listings.append(lst)
         all_ident.append(ident)
