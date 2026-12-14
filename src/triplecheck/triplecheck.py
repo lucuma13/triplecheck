@@ -1075,13 +1075,14 @@ def _check_molist_value(raw_val: str, kind: str, lineno: int, path: Path) -> Non
         sys.exit(fail(f"'{path}' has a malformed size on line {lineno}: {raw_val!r}"))
 
 
-def _load_molist(path: Path) -> tuple[Listing, str]:
+def _load_molist(path: Path) -> tuple[Listing, str, bool]:
     """
-    Load a molist TSV produced by --molist. Returns (listing, kind): a sorted
-    list of (value, filepath) tuples - int sizes or str hex digests, matching
-    live listings - plus what its first column's header says the values are.
-    Paths are NFC-normalised on load so that TSVs produced before the NFC fix
-    (or on a different OS) compare correctly against NFC-normalised live
+    Load a molist TSV produced by --molist. Returns (listing, kind, flat): a
+    sorted list of (value, filepath) tuples - int sizes or str hex digests,
+    matching live listings - plus what its first column's header says the values
+    are, and whether its second says they are file names (--molist -i) and not
+    paths. Paths are NFC-normalised on load so that TSVs produced before the NFC
+    fix (or on a different OS) compare correctly against NFC-normalised live
     listings.
 
     kind is 'size', or the algorithm of a hash (--molist -f) listing: 'xxh64',
@@ -1098,6 +1099,7 @@ def _load_molist(path: Path) -> tuple[Listing, str]:
                 sys.exit(
                     fail(f"'{path}' is not a molist TSV: the first column must be 'size' or a hash algorithm's name")
                 )
+            flat = header[1] == "filename"
             for lineno, raw_line in enumerate(f, start=2):
                 line = raw_line.rstrip("\n")
                 if not line:
@@ -1117,12 +1119,12 @@ def _load_molist(path: Path) -> tuple[Listing, str]:
             # scan_tree), before those were refused: its rows cannot be paired.
             sys.exit(fail(f"'{path}' lists '{later}' more than once"))
     if kind == "size":
-        return [(int(v), p) for v, p in rows], kind
+        return [(int(v), p) for v, p in rows], kind, flat
     lengths = {len(value) for value, _path in rows if value}
     if kind == "hash" and len(lengths) == 1:
         (length,) = lengths
         kind = next((algo for algo, digits in _DIGEST_LENGTH.items() if digits == length), kind)
-    return rows, kind
+    return rows, kind, flat
 
 
 def _tsv_dir_set(listing: Listing) -> set[str]:
@@ -1162,10 +1164,16 @@ def cmd_mocompare(paths: list[Path], args: argparse.Namespace) -> int:
     --diff there are two of them (_validate_path_count sees to it).
     """
     loaded = [_load_molist(p) for p in paths]
-    kinds = [kind for _lst, kind in loaded]
+    kinds = [kind for _lst, kind, _flat in loaded]
     is_hash = kinds[0] != "size"
     if any((kind != "size") != is_hash for kind in kinds):
         sys.exit(fail("cannot compare a hash TSV with a size TSV: recreate the listings with the same --molist mode"))
+    # A listing made with -i holds file names where another holds paths: every
+    # file in a folder would show as missing from both, whatever the trees hold.
+    flats = [flat for _lst, _kind, flat in loaded]
+    if len(set(flats)) > 1:
+        each = ", ".join(f"'{p}' has file {'names' if flat else 'paths'}" for p, flat in zip(paths, flats, strict=True))
+        sys.exit(fail(f"cannot compare a TSV made with -i with one made without: {each} - recreate them the same way"))
     # Digests of two algorithms never agree: every file would show as different,
     # with nothing to say that the files are not why. A listing that does not
     # tell its algorithm ('hash') is compared with any, as it always was.
@@ -1174,7 +1182,7 @@ def cmd_mocompare(paths: list[Path], args: argparse.Namespace) -> int:
         each = ", ".join(f"'{p}' is {kind}" for p, kind in zip(paths, kinds, strict=True) if kind != "hash")
         same = "the same -a" + (" (crc32c if one is a bucket's)" if "crc32c" in algorithms else "")
         sys.exit(fail(f"cannot compare TSVs hashed with different algorithms: {each} - recreate them with {same}"))
-    listings = _suppress_shared_empty_dirs([lst for lst, _kind in loaded])
+    listings = _suppress_shared_empty_dirs([lst for lst, _kind, _flat in loaded])
     names = [p.stem for p in paths]
 
     if args.diff:
