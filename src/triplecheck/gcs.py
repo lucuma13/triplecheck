@@ -129,7 +129,8 @@ def _run_together(commands: Sequence[Sequence[str]]) -> list[subprocess.Complete
     readers: list[threading.Thread] = []
     outputs: dict[int, tuple[str, str]] = {}
 
-    def read(index: int, proc: subprocess.Popen[str]) -> None:
+    # Quoted: before Python 3.14 this is read on every call, also when a test stands in for Popen.
+    def read(index: int, proc: "subprocess.Popen[str]") -> None:
         outputs[index] = proc.communicate()
 
     try:
