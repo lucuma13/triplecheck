@@ -69,6 +69,14 @@ triplecheck --molist "path/to/remote/dir2"                       # creates "moli
 triplecheck --mocompare "molist_dir1.tsv" "molist_dir2.tsv"
 ```
 
+Compare a local directory with a GCS bucket:
+
+```bash
+triplecheck --molist -f -a crc32c "path/to/local/dir1"           # creates "molist_dir1.tsv", hashed with crc32c
+triplecheck --molist -f "gs://my-bucket/dir2"                    # creates "molist_dir2.tsv"
+triplecheck --mocompare "molist_dir1.tsv" "molist_dir2.tsv"
+```
+
 Check that the destination contains all of the files from the source
 ```bash
 triplecheck --diff "path/to/src" "path/to/dst" | grep "<"
