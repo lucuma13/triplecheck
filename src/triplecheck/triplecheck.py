@@ -229,22 +229,25 @@ def _rel_start(root: str) -> int:
     return len(root.rstrip(os.sep)) + 1
 
 
-def _scandir_safe(current: str) -> list[os.DirEntry[str]] | None:
-    """Return the directory's entries, or None if it cannot be read."""
+def _scandir(current: str) -> list[os.DirEntry[str]]:
+    """
+    The directory's entries. One that cannot be read ends the run, as a file
+    that cannot be hashed does.
+    """
     try:
         it = os.scandir(current)
-    except OSError:
-        return None
-    with it:
-        return list(it)
+        with it:
+            return list(it)
+    except OSError as e:
+        sys.exit(fail(unreadable_message(current, e)))
 
 
 def _is_included_dir(entry: os.DirEntry[str]) -> bool:
     """True if entry is a real (non-symlink) dir outside EXCLUDED_DIR_PARTS."""
     try:
         return entry.is_dir(follow_symlinks=False) and entry.name not in EXCLUDED_DIR_PARTS
-    except OSError:
-        return False
+    except OSError as e:
+        sys.exit(fail(unreadable_message(entry.path, e)))
 
 
 def _posix_rel(path: str, root_len: int) -> str:
@@ -262,9 +265,13 @@ def _classify_entry(
     """
     Classify a scandir entry: "dir" for a subdirectory to descend into, the file
     size for a regular file to list, None for anything to skip (excluded names,
-    `-e` matches, symlinks, entries that cannot be inspected). `rel` is the
-    entry's root-relative posix path; `exclude` the `-e` patterns as a gitignore
-    matcher, a directory match pruning its subtree.
+    `-e` matches, symlinks and whatever else is neither a file nor a folder).
+    `rel` is the entry's root-relative posix path; `exclude` the `-e` patterns
+    as a gitignore matcher, a directory match pruning its subtree.
+
+    An entry the OS will not answer for ends the run: the files of a folder that
+    can be listed but not entered are such entries, and left out they would make
+    it an empty one. What is skipped is never asked about.
     """
     if _is_included_dir(entry):
         return None if exclude is not None and exclude.match_file(rel + "/") else "dir"
@@ -272,18 +279,15 @@ def _classify_entry(
     try:
         if not entry.is_file(follow_symlinks=False):
             return None
-    except OSError:
-        return None
-    if (
-        name in EXCLUDED_NAMES
-        or (not appledouble and name.startswith("._"))
-        or (exclude is not None and exclude.match_file(rel))
-    ):
-        return None
-    try:
+        if (
+            name in EXCLUDED_NAMES
+            or (not appledouble and name.startswith("._"))
+            or (exclude is not None and exclude.match_file(rel))
+        ):
+            return None
         return entry.stat(follow_symlinks=False).st_size
-    except OSError:
-        return None
+    except OSError as e:
+        sys.exit(fail(unreadable_message(entry.path, e)))
 
 
 def walk_tree(
@@ -299,10 +303,7 @@ def walk_tree(
     stack = [root]
     while stack:
         current = stack.pop()
-        entries = _scandir_safe(current)
-        if entries is None:
-            continue
-        for entry in entries:
+        for entry in _scandir(current):
             kind = _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude)
             if kind == "dir":
                 stack.append(entry.path)
@@ -323,12 +324,9 @@ def walk_tree_with_empty_dirs(
     stack = [root]
     while stack:
         current = stack.pop()
-        entries = _scandir_safe(current)
-        if entries is None:
-            continue
         eligible_children = False
         subdirs = []
-        for entry in entries:
+        for entry in _scandir(current):
             kind = _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude)
             if kind == "dir":
                 subdirs.append(entry.path)
@@ -421,20 +419,23 @@ def _require_gcs_crc32c(targets: Sequence[Target], algo: str) -> None:
 # ---------------------------------------------------------------------------
 def _survey(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -> tuple[set[str], list[list[str]]]:
     """
-    One pass over the directories under `root`, ahead of any listing or
-    hashing. Returns (dirs, equivalent_names).
+    One pass over the directories under `root`, ahead of any listing or hashing.
+    Returns (dirs, equivalent_names).
 
     dirs: the relative path (with trailing '/') of every non-excluded
-    subdirectory, used to suppress empty-dir markers that exist in at least
-    one other tree.
+    subdirectory, used to suppress empty-dir markers that exist in at least one
+    other tree.
 
     equivalent_names: every group of listed siblings whose names are one name
-    once normalised - "rosé.txt" stored composed and decomposed side by side,
-    as a normalisation-sensitive filesystem (exFAT, ext4, NTFS) allows, or one
-    name a damaged directory lists twice. Each is given as its relative path
-    exactly as the directory spells it. Both members become the same listing
-    path, so which is compared with which would fall to the order the
-    directory happens to be read in; callers refuse to go on.
+    once normalised - "rosé.txt" stored composed and decomposed side by side, as
+    a normalisation-sensitive filesystem (exFAT, ext4, NTFS) allows, or one name
+    a damaged directory lists twice. Each is given as its relative path exactly
+    as the directory spells it. Both members become the same listing path, so
+    which is compared with which would fall to the order the directory happens
+    to be read in; callers refuse to go on.
+
+    Being the first pass, it is also where a folder that cannot be read ends the
+    run, before anything is listed, hashed or saved.
     """
     root_len = _rel_start(root)
     dirs: set[str] = set()
@@ -442,13 +443,10 @@ def _survey(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -> 
     stack = [root]
     while stack:
         current = stack.pop()
-        entries = _scandir_safe(current)
-        if entries is None:
-            continue
         by_identity: dict[str, list[os.DirEntry[str]]] = {}
-        for entry in entries:
+        for entry in _scandir(current):
             by_identity.setdefault(_nfc(entry.name), []).append(entry)
-            if _classify_entry(entry, _posix_rel(entry.path, root_len), True, exclude) == "dir":
+            if _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude) == "dir":
                 dirs.add(_nfc(entry.path[root_len:]) + "/")
                 stack.append(entry.path)
         for same in by_identity.values():
@@ -458,11 +456,6 @@ def _survey(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -> 
                 if len(listed) > 1:
                     equivalent_names.append([e.path[root_len:] for e in listed])
     return dirs, equivalent_names
-
-
-def _dir_set(root: str, exclude: "PathSpec | None" = None) -> set[str]:
-    """The directories of `root` alone (see _survey)."""
-    return _survey(root, True, exclude)[0]
 
 
 def _detect_duplicates(seen: Mapping[str, list[V]]) -> tuple[list[str], list[str]]:

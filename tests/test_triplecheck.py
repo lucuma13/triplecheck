@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import errno
 import os
 import random
 import re
@@ -2277,10 +2278,14 @@ class _FakeScan(list):
 def volume(monkeypatch):
     """Returns a function planting fake entries in a real directory: plant(dir, (name, size), ...)."""
     planted: dict[str, list[_FakeEntry]] = {}
+    planted_folders: set[str] = set()
     real_scandir = os.scandir
 
     def scandir(path="."):
-        fakes = planted.get(os.path.realpath(path))
+        real = os.path.realpath(path)
+        if real in planted_folders:
+            return _FakeScan()  # a planted folder is nowhere but here: it opens, and holds nothing
+        fakes = planted.get(real)
         if fakes is None:
             return real_scandir(path)
         with real_scandir(path) as it:
@@ -2290,7 +2295,10 @@ def volume(monkeypatch):
 
     def plant(directory: Path, *entries: tuple[str, int], is_dir: bool = False) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
-        planted[os.path.realpath(directory)] = [_FakeEntry(str(directory), n, s, is_dir) for n, s in entries]
+        real = os.path.realpath(directory)
+        planted[real] = [_FakeEntry(str(directory), n, s, is_dir) for n, s in entries]
+        if is_dir:
+            planted_folders.update(os.path.join(real, name) for name, _size in entries)
         return directory
 
     return plant
@@ -3977,266 +3985,240 @@ class TestMocompareNfc:
 
 
 # ---------------------------------------------------------------------------
-# OSError paths in walk_tree (exercised via the public function)
+# What the walk cannot read ends the run
 # ---------------------------------------------------------------------------
 
+_DENIED = PermissionError(errno.EACCES, "Permission denied")
 
-class TestWalkTreeOSErrors:
-    """OSError handling inside walk_tree, exercised by calling it directly."""
+_PASSES = (triplecheck.walk_tree, triplecheck.walk_tree_with_empty_dirs, triplecheck._survey)
+every_pass = pytest.mark.parametrize("walk", _PASSES, ids=lambda walk: walk.__name__.strip("_"))
 
-    def test_scandir_oserror_skipped(self, tmp_path):
-        """An OSError from os.scandir inside walk_tree is caught and the subtree skipped."""
+
+def _walk(walk, root: Path, appledouble: bool = False, exclude: list[str] | None = None) -> list:
+    """Run one of the passes over `root` to its end (two of them are generators)."""
+    return list(walk(str(root), appledouble, triplecheck.exclude_spec(exclude) if exclude else None))
+
+
+class _BrokenScan(_FakeScan):
+    """A directory whose listing breaks off part-way: a failing disk, a share that went away."""
+
+    def __iter__(self):
+        raise OSError(errno.EIO, "Input/output error")
+
+
+def _scandir_failing_at(target: Path, error: OSError | None = None):
+    """os.scandir that cannot read `target`: it raises `error`, or with none given the listing breaks off."""
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        if str(path) != str(target):
+            return real_scandir(path)
+        if error is None:
+            return _BrokenScan()
+        raise error
+
+    return scandir
+
+
+def _scandir_with_entry(name: str, **answers):
+    """
+    os.scandir whose entry `name` answers is_dir / is_file / stat as `answers`
+    says: with the value given, or by raising it when it is an OSError.
+    """
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        with real_scandir(path) as it:
+            entries = list(it)
+        for i, entry in enumerate(entries):
+            if entry.name == name:
+                double = mock.MagicMock(wraps=entry)
+                double.name, double.path = entry.name, entry.path
+                for call, answer in answers.items():
+                    if isinstance(answer, OSError):
+                        getattr(double, call).side_effect = answer
+                    else:
+                        getattr(double, call).return_value = answer
+                entries[i] = double
+        return _FakeScan(entries)
+
+    return scandir
+
+
+class TestUnreadableEndsTheRun:
+    """
+    A folder that cannot be read, or an entry the OS will not answer for, ends
+    the run with the OS's reason - in each of the three passes over a tree. It
+    used to be left out, which made it an empty folder: unreadable in two
+    copies, it matched whatever each of them held.
+
+    The refusals are simulated here, so these run everywhere; the class below
+    uses real permissions where they bind.
+    """
+
+    @pytest.fixture
+    def tree(self, tmp_path):
+        """src/file.txt and src/sub/inner.txt"""
         src = tmp_path / "src"
-        src.mkdir()
+        (src / "sub").mkdir(parents=True)
         make_file(src / "file.txt", b"data")
-        sub = src / "sub"
-        sub.mkdir()
-        make_file(sub / "inner.txt", b"inner")
+        make_file(src / "sub" / "inner.txt", b"inner")
+        return src
 
-        real_scandir = os.scandir
+    @staticmethod
+    def ended(exc, capsys, path: Path, reason: str) -> None:
+        """The run ended with the usage status and one line naming `path` and the OS's `reason`."""
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == f"Error: '{path}' cannot be read: {reason}\n"
 
-        def patched(path):
-            if str(path) == str(sub):
-                raise OSError("simulated")
-            return real_scandir(path)
+    @every_pass
+    def test_folder_that_cannot_be_opened(self, tree, monkeypatch, capsys, walk):
+        monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree / "sub", _DENIED))
+        with pytest.raises(SystemExit) as exc:
+            _walk(walk, tree)
+        self.ended(exc, capsys, tree / "sub", "Permission denied")
 
-        with mock.patch("os.scandir", side_effect=patched):
-            entries = list(triplecheck.walk_tree(str(src), appledouble=False))
-        paths = [e[0] for e in entries]
-        assert any("file.txt" in p for p in paths)
-        assert not any("inner.txt" in p for p in paths)
+    @every_pass
+    def test_root_that_cannot_be_opened(self, tree, monkeypatch, capsys, walk):
+        monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree, _DENIED))
+        with pytest.raises(SystemExit) as exc:
+            _walk(walk, tree)
+        self.ended(exc, capsys, tree, "Permission denied")
 
-    def test_is_dir_or_is_file_oserror_skipped(self, tmp_path):
-        """An OSError from entry.is_dir()/is_file() inside walk_tree is caught and the entry skipped."""
-        src = tmp_path / "src"
-        src.mkdir()
-        make_file(src / "good.txt", b"ok")
-        make_file(src / "bad.txt", b"bad")
+    @every_pass
+    def test_folder_whose_listing_breaks_off(self, tree, monkeypatch, capsys, walk):
+        monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree / "sub"))
+        with pytest.raises(SystemExit) as exc:
+            _walk(walk, tree)
+        self.ended(exc, capsys, tree / "sub", "Input/output error")
 
-        real_scandir = os.scandir
+    @every_pass
+    @pytest.mark.parametrize(
+        "answers",
+        [
+            {"is_dir": _DENIED},
+            {"is_dir": False, "is_file": _DENIED},
+            {"is_dir": False, "is_file": True, "stat": _DENIED},
+        ],
+        ids=["is_dir", "is_file", "stat"],
+    )
+    def test_entry_the_os_will_not_answer_for(self, tree, monkeypatch, capsys, walk, answers):
+        """The last is what a file is in a folder that can be listed but not entered."""
+        monkeypatch.setattr(os, "scandir", _scandir_with_entry("file.txt", **answers))
+        with pytest.raises(SystemExit) as exc:
+            _walk(walk, tree)
+        self.ended(exc, capsys, tree / "file.txt", "Permission denied")
 
-        def patched(path):
-            it = real_scandir(path)
-            entries = list(it)
-            wrapped = []
-            for e in entries:
-                if e.name == "bad.txt":
-                    m = mock.MagicMock(wraps=e)
-                    m.name = e.name
-                    m.path = e.path
-                    m.is_dir.side_effect = OSError("simulated")
-                    m.is_file.side_effect = OSError("simulated")
-                    wrapped.append(m)
-                else:
-                    wrapped.append(e)
-            cm = mock.MagicMock()
-            cm.__enter__ = mock.Mock(return_value=None)
-            cm.__exit__ = mock.Mock(return_value=False)
-            cm.__iter__ = mock.Mock(return_value=iter(wrapped))
-            return cm
+    @every_pass
+    @pytest.mark.parametrize(
+        ("name", "exclude"),
+        [(".DS_Store", None), ("._clip.mov", None), ("notes.tmp", ["*.tmp"])],
+        ids=["built-in exclusion", "AppleDouble without -X", "-e"],
+    )
+    def test_file_left_out_is_never_asked_about(self, tree, monkeypatch, walk, name, exclude):
+        """So nothing the comparison ignores can end it."""
+        make_file(tree / name)
+        monkeypatch.setattr(os, "scandir", _scandir_with_entry(name, stat=_DENIED))
+        _walk(walk, tree, exclude=exclude)
 
-        with mock.patch("os.scandir", side_effect=patched):
-            entries = list(triplecheck.walk_tree(str(src), appledouble=False))
-        paths = [e[0] for e in entries]
-        assert any("good.txt" in p for p in paths)
-        assert not any("bad.txt" in p for p in paths)
+    @every_pass
+    def test_appledouble_file_is_asked_about_once_it_is_listed(self, tree, monkeypatch, capsys, walk):
+        make_file(tree / "._clip.mov")
+        monkeypatch.setattr(os, "scandir", _scandir_with_entry("._clip.mov", stat=_DENIED))
+        with pytest.raises(SystemExit) as exc:
+            _walk(walk, tree, appledouble=True)
+        self.ended(exc, capsys, tree / "._clip.mov", "Permission denied")
 
-    def test_stat_oserror_skipped(self, tmp_path):
-        """An OSError from entry.stat() inside walk_tree is caught and the entry skipped."""
-        src = tmp_path / "src"
-        src.mkdir()
-        make_file(src / "good.txt", b"ok")
-        make_file(src / "bad.txt", b"bad")
-
-        real_scandir = os.scandir
-
-        def patched(path):
-            it = real_scandir(path)
-            entries = list(it)
-            wrapped = []
-            for e in entries:
-                if e.name == "bad.txt":
-                    m = mock.MagicMock(wraps=e)
-                    m.name = e.name
-                    m.path = e.path
-                    m.is_dir.return_value = False
-                    m.is_file.return_value = True
-                    m.stat.side_effect = OSError("simulated")
-                    wrapped.append(m)
-                else:
-                    wrapped.append(e)
-            cm = mock.MagicMock()
-            cm.__enter__ = mock.Mock(return_value=None)
-            cm.__exit__ = mock.Mock(return_value=False)
-            cm.__iter__ = mock.Mock(return_value=iter(wrapped))
-            return cm
-
-        with mock.patch("os.scandir", side_effect=patched):
-            entries = list(triplecheck.walk_tree(str(src), appledouble=False))
-        paths = [e[0] for e in entries]
-        assert any("good.txt" in p for p in paths)
-        assert not any("bad.txt" in p for p in paths)
+    @every_pass
+    @pytest.mark.parametrize(
+        ("name", "exclude"), [(".Trashes", None), ("cache", ["cache/"])], ids=["built-in exclusion", "-e"]
+    )
+    def test_folder_left_out_is_never_opened(self, tree, monkeypatch, walk, name, exclude):
+        """.Trashes and its like are shut by macOS itself at the root of a volume."""
+        (tree / name).mkdir()
+        monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree / name, _DENIED))
+        _walk(walk, tree, exclude=exclude)
 
 
-# ---------------------------------------------------------------------------
-# OSError paths in walk_tree_with_empty_dirs
-# ---------------------------------------------------------------------------
+class TestUnreadableFoldersOnDisk:
+    """
+    The same through the CLI with real permissions, wherever they keep this
+    user out: not on Windows, nor for root.
+    """
 
+    @pytest.fixture
+    def shut(self, tmp_path):
+        """
+        Returns shut(mode, name="shut"): two copies of a tree, src and dest,
+        each with a folder of that name and mode. dest's holds a file src's
+        does not, so the two only match if the folder goes unread.
+        """
+        folders: list[Path] = []
 
-class TestWalkTreeWithEmptyDirsOSErrors:
-    """OSError handling inside walk_tree_with_empty_dirs."""
+        def make(mode: int, name: str = "shut") -> tuple[Path, Path]:
+            roots = (tmp_path / "src", tmp_path / "dest")
+            for root in roots:
+                (root / name).mkdir(parents=True)
+                make_file(root / "ok.txt", b"ok")
+                make_file(root / name / "in.txt", b"in")
+            make_file(roots[1] / name / "extra.txt", b"only in dest")
+            for root in roots:
+                folders.append(root / name)
+                (root / name).chmod(mode)
+            if os.access(roots[0] / name / "in.txt", os.F_OK):
+                pytest.skip("permissions do not keep this user out here")
+            return roots
 
-    def test_scandir_oserror_skipped(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        make_file(src / "file.txt", b"data")
-        sub = src / "sub"
-        sub.mkdir()
-        make_file(sub / "inner.txt", b"inner")
+        yield make
+        for folder in folders:
+            folder.chmod(0o700)
 
-        real_scandir = os.scandir
+    @pytest.mark.parametrize(
+        "flags", [[], ["-f"], ["-i"], ["--diff"], ["-f", "-i"]], ids=lambda flags: " ".join(flags) or "sizes"
+    )
+    def test_unreadable_in_both_copies_is_not_a_match(self, shut, capsys, monkeypatch, flags):
+        src, dest = shut(0o000)
+        monkeypatch.setattr(triplecheck, "_hash_all", lambda *_a, **_k: pytest.fail("hashed a tree it cannot read"))
+        with pytest.raises(SystemExit) as exc:
+            run(*flags, str(src), str(dest))
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert f"{os.path.join('src', 'shut')}' cannot be read: Permission denied" in err
+        assert out == ""
 
-        def patched(path):
-            if str(path) == str(sub):
-                raise OSError("simulated")
-            return real_scandir(path)
+    def test_listable_but_not_enterable_is_not_a_match(self, shut, capsys):
+        """r-- without x: its names can be read, nothing about them can. It used to look empty."""
+        src, dest = shut(0o400)
+        with pytest.raises(SystemExit) as exc:
+            run(str(src), str(dest))
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert f"{os.path.join('src', 'shut', 'in.txt')}' cannot be read: Permission denied" in err
+        assert out == ""
 
-        with mock.patch("os.scandir", side_effect=patched):
-            entries = list(triplecheck.walk_tree_with_empty_dirs(str(src), appledouble=False))
-        paths = [e[0] for e in entries]
-        assert any("file.txt" in p for p in paths)
-        assert not any("inner.txt" in p for p in paths)
+    def test_given_as_a_path(self, shut, capsys):
+        """It used to count as an empty folder."""
+        src, dest = shut(0o000)
+        with pytest.raises(SystemExit) as exc:
+            run(str(src / "shut"), str(dest))
+        assert exc.value.code == 2
+        assert f"{os.path.join('src', 'shut')}' cannot be read: Permission denied" in capsys.readouterr().err
 
-    def test_is_dir_or_is_file_oserror_skipped(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        make_file(src / "good.txt", b"ok")
-        make_file(src / "bad.txt", b"bad")
+    def test_no_listing_is_saved(self, shut, chdir):
+        src, dest = shut(0o000)
+        for paths in ([str(src)], [str(dest), str(src)]):
+            with pytest.raises(SystemExit) as exc:
+                run("--molist", *paths)
+            assert exc.value.code == 2
+        assert list(chdir.iterdir()) == []
 
-        real_scandir = os.scandir
+    def test_left_out_with_e_the_run_goes_on(self, shut):
+        src, dest = shut(0o000)
+        assert run("-e", "shut/", str(src), str(dest)) == 0
 
-        def patched(path):
-            it = real_scandir(path)
-            entries = list(it)
-            wrapped = []
-            for e in entries:
-                if e.name == "bad.txt":
-                    m = mock.MagicMock(wraps=e)
-                    m.name = e.name
-                    m.path = e.path
-                    m.is_dir.side_effect = OSError("simulated")
-                    m.is_file.side_effect = OSError("simulated")
-                    wrapped.append(m)
-                else:
-                    wrapped.append(e)
-            cm = mock.MagicMock()
-            cm.__enter__ = mock.Mock(return_value=None)
-            cm.__exit__ = mock.Mock(return_value=False)
-            cm.__iter__ = mock.Mock(return_value=iter(wrapped))
-            return cm
-
-        with mock.patch("os.scandir", side_effect=patched):
-            entries = list(triplecheck.walk_tree_with_empty_dirs(str(src), appledouble=False))
-        paths = [e[0] for e in entries]
-        assert any("good.txt" in p for p in paths)
-        assert not any("bad.txt" in p for p in paths)
-
-    def test_stat_oserror_skipped(self, tmp_path):
-        src = tmp_path / "src"
-        src.mkdir()
-        make_file(src / "good.txt", b"ok")
-        make_file(src / "bad.txt", b"bad")
-
-        real_scandir = os.scandir
-
-        def patched(path):
-            it = real_scandir(path)
-            entries = list(it)
-            wrapped = []
-            for e in entries:
-                if e.name == "bad.txt":
-                    m = mock.MagicMock(wraps=e)
-                    m.name = e.name
-                    m.path = e.path
-                    m.is_dir.return_value = False
-                    m.is_file.return_value = True
-                    m.stat.side_effect = OSError("simulated")
-                    wrapped.append(m)
-                else:
-                    wrapped.append(e)
-            cm = mock.MagicMock()
-            cm.__enter__ = mock.Mock(return_value=None)
-            cm.__exit__ = mock.Mock(return_value=False)
-            cm.__iter__ = mock.Mock(return_value=iter(wrapped))
-            return cm
-
-        with mock.patch("os.scandir", side_effect=patched):
-            entries = list(triplecheck.walk_tree_with_empty_dirs(str(src), appledouble=False))
-        paths = [e[0] for e in entries]
-        assert any("good.txt" in p for p in paths)
-        assert not any("bad.txt" in p for p in paths)
-
-
-# ---------------------------------------------------------------------------
-# OSError paths in _dir_set
-# ---------------------------------------------------------------------------
-
-
-class TestDirSetOSErrors:
-    """OSError handling inside _dir_set, accessed via the inner module."""
-
-    def test_scandir_oserror_skipped(self, tmp_path):
-        """An OSError from os.scandir inside _dir_set skips that subtree."""
-        src = tmp_path / "src"
-        src.mkdir()
-        sub = src / "sub"
-        sub.mkdir()
-        (sub / "nested").mkdir()
-
-        real_scandir = os.scandir
-
-        def patched(path):
-            if str(path) == str(sub):
-                raise OSError("simulated")
-            return real_scandir(path)
-
-        with mock.patch("os.scandir", side_effect=patched):
-            dirs = triplecheck._dir_set(str(src))
-        # "sub/" is added before the error; "sub/nested/" is not
-        assert "sub/" in dirs
-        assert "sub/nested/" not in dirs
-
-    def test_is_dir_oserror_skipped(self, tmp_path):
-        """An OSError from entry.is_dir() inside _dir_set skips that entry."""
-        src = tmp_path / "src"
-        src.mkdir()
-        (src / "real_sub").mkdir()
-        make_file(src / "file.txt", b"x")
-
-        real_scandir = os.scandir
-
-        def patched(path):
-            it = real_scandir(path)
-            entries = list(it)
-            wrapped = []
-            for e in entries:
-                if e.name == "file.txt":
-                    m = mock.MagicMock(wraps=e)
-                    m.name = e.name
-                    m.path = e.path
-                    m.is_dir.side_effect = OSError("simulated")
-                    wrapped.append(m)
-                else:
-                    wrapped.append(e)
-            cm = mock.MagicMock()
-            cm.__enter__ = mock.Mock(return_value=None)
-            cm.__exit__ = mock.Mock(return_value=False)
-            cm.__iter__ = mock.Mock(return_value=iter(wrapped))
-            return cm
-
-        with mock.patch("os.scandir", side_effect=patched):
-            dirs = triplecheck._dir_set(str(src))
-        assert "real_sub/" in dirs
+    def test_folder_triplecheck_never_opens(self, shut):
+        src, dest = shut(0o000, name=".Trashes")
+        assert run(str(src), str(dest)) == 0
 
 
 # ---------------------------------------------------------------------------
