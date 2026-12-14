@@ -66,6 +66,8 @@ from mhl_suite.cli.toolkit import (
     install_signal_handlers,
     interrupted,
     log_warning,
+    quiet_broken_pipe,
+    start_up,
 )
 from mhl_suite.osutils import not_found_message, supports_color, unreadable_message
 from mhl_suite.sorting import sort_key
@@ -784,6 +786,40 @@ def _write_listing(name: str, listing: Listing, full: bool, ignore: bool) -> Non
         sys.exit(fail(f"'{out}' cannot be written: {e.strerror or e}"))
 
 
+def _names_not_utf8(listing: Listing) -> list[str]:
+    """
+    The paths of `listing` that are not text. A POSIX file name is bytes, and
+    Python carries each byte that is not UTF-8 as a lone surrogate: such a name
+    compares, sorts and prints (escaped) like any other, but a listing file is
+    UTF-8 text and cannot hold it.
+    """
+    found: list[str] = []
+    for _value, path in listing:
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            found.append(path)
+    return found
+
+
+def _refuse_names_not_utf8(found: Sequence[tuple[str, list[str]]]) -> bool:
+    """
+    Report the names a listing cannot hold (see _names_not_utf8), each as its
+    bytes, under the label of the tree it is in. Returns True when there were
+    any: the caller saves nothing.
+    """
+    for label, names in found:
+        for name in names:
+            log_warning(f"  ⚠️  a name in {label} is not valid UTF-8: {os.fsencode(name)!r}")
+    if not any(names for _label, names in found):
+        return False
+    print(
+        "\n🛑 No listings saved: a listing is UTF-8 text and cannot hold these names. "
+        "Rename them, or exclude them with -e.\n"
+    )
+    return True
+
+
 def cmd_save(
     paths: Sequence[Target],
     listings: list[Listing],
@@ -795,6 +831,9 @@ def cmd_save(
         _print_dupe_warnings(path.name, ident, conflict, args.full)
     if any(all_conflict):
         print("\n🛑 No listings saved: conflicting duplicates would be missing from them (see warnings above).\n")
+        return 2
+    not_utf8 = [(path.name, _names_not_utf8(listing)) for path, listing in zip(paths, listings, strict=True)]
+    if _refuse_names_not_utf8(not_utf8):
         return 2
     used: set[str] = set()
     for path, listing in zip(paths, listings, strict=True):
@@ -1290,12 +1329,22 @@ def _run(argv: list[str] | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the CLI, printing a PyPI upgrade hint on the way out; Ctrl+C and SIGTERM end it with one word."""
+    """
+    Run the CLI, printing a PyPI upgrade hint on the way out. Ctrl+C and SIGTERM
+    end it with one word; a reader that stops early (`triplecheck a b | head`)
+    ends it without one.
+
+    start_up() comes first, as in every CLI of the suite: on Linux a file name
+    is bytes, so it has names decode as UTF-8 whatever the locale says, and a
+    name that is not text at all print escaped rather than end the run.
+    """
+    start_up()
     install_signal_handlers()
-    try:
-        return run_with_update_check("triplecheck", __version__, lambda: _run(argv))
-    except KeyboardInterrupt as exc:
-        return interrupted(exc)
+    with quiet_broken_pipe():
+        try:
+            return run_with_update_check("triplecheck", __version__, lambda: _run(argv))
+        except KeyboardInterrupt as exc:
+            return interrupted(exc)
 
 
 if __name__ == "__main__":  # pragma: no cover

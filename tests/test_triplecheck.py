@@ -1,9 +1,13 @@
 """Test suite for triplecheck."""
 
 import argparse
+import contextlib
 import os
 import random
+import re
+import shutil
 import string
+import subprocess
 import sys
 import unicodedata
 from pathlib import Path
@@ -2269,6 +2273,29 @@ class _FakeScan(list):
         return False
 
 
+@pytest.fixture
+def volume(monkeypatch):
+    """Returns a function planting fake entries in a real directory: plant(dir, (name, size), ...)."""
+    planted: dict[str, list[_FakeEntry]] = {}
+    real_scandir = os.scandir
+
+    def scandir(path="."):
+        fakes = planted.get(os.path.realpath(path))
+        if fakes is None:
+            return real_scandir(path)
+        with real_scandir(path) as it:
+            return _FakeScan([*it, *(_FakeEntry(str(path), e.name, e._size, e._is_dir) for e in fakes)])
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    def plant(directory: Path, *entries: tuple[str, int], is_dir: bool = False) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        planted[os.path.realpath(directory)] = [_FakeEntry(str(directory), n, s, is_dir) for n, s in entries]
+        return directory
+
+    return plant
+
+
 class TestEquivalentNames:
     """
     A normalisation-sensitive volume (exFAT, ext4, NTFS) can hold "rosé.txt"
@@ -2284,28 +2311,6 @@ class TestEquivalentNames:
 
     NFC = "ros\u00e9.txt"
     NFD = "rose\u0301.txt"
-
-    @pytest.fixture
-    def volume(self, tmp_path, monkeypatch):
-        """Returns a function planting fake entries in a real directory: plant(dir, (name, size), ...)."""
-        planted: dict[str, list[_FakeEntry]] = {}
-        real_scandir = os.scandir
-
-        def scandir(path="."):
-            fakes = planted.get(os.path.realpath(path))
-            if fakes is None:
-                return real_scandir(path)
-            with real_scandir(path) as it:
-                return _FakeScan([*it, *(_FakeEntry(str(path), e.name, e._size, e._is_dir) for e in fakes)])
-
-        monkeypatch.setattr(os, "scandir", scandir)
-
-        def plant(directory: Path, *entries: tuple[str, int], is_dir: bool = False) -> Path:
-            directory.mkdir(parents=True, exist_ok=True)
-            planted[os.path.realpath(directory)] = [_FakeEntry(str(directory), n, s, is_dir) for n, s in entries]
-            return directory
-
-        return plant
 
     @pytest.fixture
     def twins(self, volume, tmp_path):
@@ -2441,6 +2446,159 @@ class TestEquivalentNames:
             run("--mocompare", str(a), str(b))
         assert exc.value.code == 2
         assert f"lists '{self.NFC}' more than once" in capsys.readouterr().err
+
+    def test_real_twins_stop_the_run_where_the_filesystem_keeps_both(self, tmp_path, capsys):
+        """The same on a real directory, wherever the two forms stay two files (Linux, Windows)."""
+        src, dest = tmp_path / "src", tmp_path / "dest"
+        src.mkdir()
+        dest.mkdir()
+        make_file(src / self.NFC, b"aaa")
+        make_file(src / self.NFD, b"bbbbb")
+        if len(os.listdir(src)) != 2:
+            pytest.skip("this filesystem folds the two forms into one name")
+        assert run("-f", str(src), str(dest)) == 2
+        assert "2 names in source are the same name once normalised" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Names that are not text (on Linux a file name is bytes)
+# ---------------------------------------------------------------------------
+
+
+class TestNamesThatAreNotText:
+    """
+    On Linux a file name is bytes and nothing makes them UTF-8: a name written
+    by an older system, or a damaged one, reaches Python with each such byte as
+    a lone surrogate. It compares like any other name; shown, it is escaped; a
+    listing file, being UTF-8 text, refuses it.
+
+    Neither macOS nor Windows can create such a file, so the entries are
+    simulated, and the last tests use a real one where the filesystem takes it.
+    """
+
+    BAD = "clip\udcff\udcfe.mov"  # b"clip\xff\xfe.mov", as Python decodes it
+
+    @staticmethod
+    def shown_escaped(out: str) -> bool:
+        """The name as a stream writes it: its bytes escaped (as backslashreplace spells them on Windows)."""
+        return re.search(r"clip\\(xff\\xfe|udcff\\udcfe)\.mov", out) is not None
+
+    def test_shown_escaped_where_it_differs(self, volume, tmp_path, capsys):
+        src = volume(tmp_path / "src", (self.BAD, 4))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run(str(src), str(dest)) == 1
+        assert self.shown_escaped(capsys.readouterr().out)
+
+    def test_shown_escaped_in_diff_mode(self, volume, tmp_path, capsys):
+        src = volume(tmp_path / "src", (self.BAD, 4))
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run("--diff", str(src), str(dest)) == 1
+        out = capsys.readouterr().out
+        assert out.startswith("< clip")
+        assert self.shown_escaped(out)
+
+    def test_same_name_on_both_sides_matches(self, volume, tmp_path):
+        src = volume(tmp_path / "src", (self.BAD, 4))
+        dest = volume(tmp_path / "dest", (self.BAD, 4))
+        assert run(str(src), str(dest)) == 0
+
+    def test_listing_is_refused(self, volume, tmp_path, chdir, capsys):
+        src = volume(tmp_path / "src", (self.BAD, 4), ("ok.txt", 2))
+        assert run("--molist", str(src)) == 2
+        out, err = capsys.readouterr()
+        assert f"a name in src is not valid UTF-8: {os.fsencode(self.BAD)!r}" in err
+        assert "No listings saved" in out
+        assert list(chdir.iterdir()) == []
+
+    def test_no_listing_is_saved_for_the_other_trees_either(self, volume, tmp_path, chdir):
+        src = volume(tmp_path / "src", (self.BAD, 4))
+        fine = tmp_path / "fine"
+        fine.mkdir()
+        make_file(fine / "ok.txt", b"ok")
+        assert run("--molist", str(fine), str(src)) == 2
+        assert list(chdir.iterdir()) == []
+
+    def test_listing_is_saved_once_the_name_is_excluded(self, volume, tmp_path, chdir):
+        src = volume(tmp_path / "src", (self.BAD, 4), ("ok.txt", 2))
+        assert run("--molist", "-e", "clip*", str(src)) == 0
+        assert (chdir / "molist_src.tsv").read_text(encoding="utf-8") == "size\tfilepath\n2\tok.txt\n"
+
+    @pytest.fixture
+    def real(self, tmp_path):
+        """A directory holding a real file with such a name, where the filesystem takes one (Linux)."""
+        src = tmp_path / "src"
+        src.mkdir()
+        try:
+            with open(os.path.join(os.fsencode(src), b"clip\xff\xfe.mov"), "wb") as f:
+                f.write(b"data")
+        except (OSError, UnicodeError):
+            pytest.skip("this filesystem takes no name that is not UTF-8")
+        if os.listdir(src) != [self.BAD]:
+            pytest.skip("names do not decode as UTF-8 here")
+        return src
+
+    def test_real_name_hashes_and_matches_its_copy(self, real, tmp_path):
+        dest = tmp_path / "dest"
+        shutil.copytree(real, dest)
+        assert run("-f", str(real), str(dest)) == 0
+
+    def test_real_name_is_shown_escaped(self, real, tmp_path, capsys):
+        dest = tmp_path / "dest"
+        dest.mkdir()
+        assert run("-f", str(real), str(dest)) == 1
+        assert self.shown_escaped(capsys.readouterr().out)
+
+
+# ---------------------------------------------------------------------------
+# The entry point
+# ---------------------------------------------------------------------------
+
+
+class TestEntryPoint:
+    """What main(), the console script, settles around the run."""
+
+    def test_start_up_comes_first_and_the_run_is_inside_the_pipe_guard(self, monkeypatch):
+        calls = []
+
+        @contextlib.contextmanager
+        def guard():
+            calls.append("guard entered")
+            yield
+            calls.append("guard left")
+
+        monkeypatch.setattr(triplecheck, "start_up", lambda: calls.append("start_up"))
+        monkeypatch.setattr(triplecheck, "quiet_broken_pipe", guard)
+        monkeypatch.setattr(triplecheck, "_run", lambda _argv: calls.append("run") or 0)
+        assert triplecheck.main(["a", "b"]) == 0
+        assert calls == ["start_up", "guard entered", "run", "guard left"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows has no SIGPIPE")
+    def test_a_reader_that_stops_early_ends_the_run_quietly(self, tmp_path):
+        """`triplecheck a b | head -1`: not a word on stderr, and the status of a process SIGPIPE ended."""
+        rows = "".join(f"1\treel_{i:05d}/a_clip_name_long_enough_to_fill_the_pipe_{i:05d}.mov\n" for i in range(3000))
+        full, empty = tmp_path / "molist_full.tsv", tmp_path / "molist_empty.tsv"
+        full.write_text("size\tfilepath\n" + rows, encoding="utf-8")
+        empty.write_text("size\tfilepath\n", encoding="utf-8")
+        proc = subprocess.Popen(  # noqa: S603 - this interpreter, on files the test wrote
+            [sys.executable, "-m", "triplecheck.triplecheck", "--mocompare", str(full), str(empty)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "NO_UPDATE_CHECK": "1"},
+        )
+        assert proc.stdout is not None
+        assert proc.stderr is not None
+        try:
+            assert proc.stdout.readline()  # the header row, then the reader goes
+            proc.stdout.close()
+            status = proc.wait(timeout=60)
+            err = proc.stderr.read()
+        finally:
+            proc.kill()
+            proc.stderr.close()
+        assert status == int(SignalExit.SIGPIPE)
+        assert err == b""
 
 
 # ---------------------------------------------------------------------------
