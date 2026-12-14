@@ -108,6 +108,8 @@ Target = Path | GcsTarget
 EXCLUDED_NAMES = frozenset(
     {
         ".DS_Store",
+        "Thumbs.db",
+        "desktop.ini",
     }
 )
 
@@ -119,6 +121,9 @@ EXCLUDED_DIR_PARTS = frozenset(
         ".DocumentRevisions-V100",
         ".TemporaryItems",
         "lost+found",
+        ".Trash-1000",
+        "$RECYCLE.BIN",
+        "System Volume Information",
     }
 )
 

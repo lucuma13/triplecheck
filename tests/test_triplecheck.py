@@ -1244,16 +1244,17 @@ class TestEdgeCases:
         assert run(str(src), str(dest)) == 1
         assert run("-f", str(src), str(dest)) == 1
 
-    def test_ds_store_excluded(self, tmp_path):
-        """.DS_Store files should be silently ignored on both sides."""
+    @pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini"])
+    def test_os_junk_files_excluded(self, tmp_path, name):
+        """Files in EXCLUDED_NAMES should be silently ignored on both sides."""
         src = tmp_path / "src"
         src.mkdir()
         dest = tmp_path / "dest"
         dest.mkdir()
         make_file(src / "file.txt", b"data")
         make_file(dest / "file.txt", b"data")
-        make_file(src / ".DS_Store", b"mac junk src")
-        make_file(dest / ".DS_Store", b"mac junk dest - different content")
+        make_file(src / name, b"junk src")
+        make_file(dest / name, b"junk dest - different content")
         assert run(str(src), str(dest)) == 0
         assert run("-f", str(src), str(dest)) == 0
 
@@ -2001,6 +2002,9 @@ class TestSystemExclusions:
             ".DocumentRevisions-V100",
             ".TemporaryItems",
             "lost+found",
+            ".Trash-1000",
+            "$RECYCLE.BIN",
+            "System Volume Information",
         ):
             forbidden = dest / forbidden_name
             forbidden.mkdir()
@@ -4322,7 +4326,10 @@ class TestUnreadableFoldersOnDisk:
         src, dest = shut(0o000)
         assert run("-e", "shut/", str(src), str(dest)) == 0
 
-    @pytest.mark.parametrize("name", [".Trashes", ".TemporaryItems", "lost+found"])
+    @pytest.mark.parametrize(
+        "name",
+        [".Trashes", ".TemporaryItems", "lost+found", ".Trash-1000", "$RECYCLE.BIN", "System Volume Information"],
+    )
     def test_folder_triplecheck_never_opens(self, shut, name):
         """OS junk that a volume keeps shut."""
         src, dest = shut(0o000, name=name)
