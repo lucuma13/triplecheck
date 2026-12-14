@@ -15,14 +15,14 @@ Three hash functions are available: [xxhash](https://pypi.org/project/xxhash) fo
 
 ### 🚀 Installation
 
-1. Install the `uv` package manager with the [official installer](https://docs.astral.sh/uv/getting-started/installation/), or:
-* macOS: `brew install uv`
-* Windows: `winget install astral-sh.uv`
-* Linux (Debian): `apt-get install uv`
+1. Install the `uv` package manager with the [official installer](https://docs.astral.sh/uv/getting-started/installation/), and optionally [gcloud CLI](https://cloud.google.com/sdk/docs/install) or:
+* macOS: `brew install uv gcloud-cli`
+* Windows: `winget install astral-sh.uv Google.CloudSDK`
+* Linux (Debian): `apt-get install uv google-cloud-cli`
 <!--
-* Linux (RHEL): `yum install uv`
+* Linux (RHEL): `yum install uv google-cloud-cli`
 * Linux (SUSE): `zypper install python-uv`
-* Linux (Arch): `pacman -S muv`
+* Linux (Arch): `pacman -S uv google-cloud-cli`
 -->
 
 2. Install the tool:
@@ -58,6 +58,7 @@ triplecheck "path/to/dir1" "path/to/dir2" "path/to/dir3"         # metadata-only
 triplecheck -f "path/to/dir1" "path/to/dir2"                     # full  comparison: hash every file
 triplecheck -i "path/to/dir1" "path/to/dir2"                     # ignore folder structure
 triplecheck -e "*.mhl" -e "*.txt" "path/to/dir1" "path/to/dir2"  # exclude .mhl and .txt files
+triplecheck "path/to/dir1" "gs://my-bucket/prefix"                # compare local paths and cloud objects (GCS)
 ```
 
 Compare two or more directories on different machines:
