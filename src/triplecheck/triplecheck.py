@@ -1112,6 +1112,8 @@ def _load_molist(path: Path) -> tuple[Listing, str, bool]:
                 rows.append((raw_val, _nfc(filepath)))
     except OSError as e:
         sys.exit(fail(unreadable_message(path, e)))
+    except UnicodeDecodeError:
+        sys.exit(fail(f"'{path}' is not a molist TSV: it is not UTF-8 text"))
     rows.sort(key=lambda e: e[1])
     for (_value, earlier), (_value2, later) in itertools.pairwise(rows):
         if earlier == later:

@@ -4537,6 +4537,23 @@ class TestLoadMolistEdgeCases:
         assert triplecheck._load_molist(tsv) == ([], values, True)
 
     @pytest.mark.parametrize(
+        "content",
+        [
+            b"size\tfilepath\n4\tcaf\xe9.mov\n",  # a name saved as Latin-1
+            "size\tfilepath\n4\tcafé.mov\n".encode("utf-16"),  # the whole file saved as UTF-16
+        ],
+        ids=["latin-1 name", "utf-16 file"],
+    )
+    def test_tsv_that_is_not_utf8_exits(self, tmp_path, content, capsys):
+        """With an error of its own, where it ended in a traceback."""
+        tsv = tmp_path / "bad.tsv"
+        tsv.write_bytes(content)
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._load_molist(tsv)
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == f"Error: '{tsv}' is not a molist TSV: it is not UTF-8 text\n"
+
+    @pytest.mark.parametrize(
         ("algo", "digest"),
         [("crc32c", "9a71bb4c"), ("xxh64", "26c7827d889f6da3"), ("xxh128", "ab" * 16), ("blake3", "cd" * 32)],
     )
