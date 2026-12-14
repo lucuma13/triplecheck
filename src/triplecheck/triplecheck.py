@@ -72,7 +72,7 @@ from mhl_suite.cli.toolkit import (
 from mhl_suite.osutils import not_found_message, supports_color, unreadable_message
 from mhl_suite.sorting import sort_key
 
-from triplecheck.gcs import GcsError, GcsObject, GcsTarget, is_gcs_url, list_gcs
+from triplecheck.gcs import GcsError, GcsObject, GcsTarget, canonical_url, is_gcs_url, list_gcs
 from triplecheck.update_checker import run_with_update_check
 
 if TYPE_CHECKING:
@@ -351,56 +351,68 @@ def scan_tree(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -
     return Scan(prefix, files, sizes, empty_dirs, dirs, equivalent_names)
 
 
-def _gcs_excluded(rel: str, appledouble: bool, exclude: "PathSpec | None") -> bool:
-    """True when a GCS object's relative POSIX path should be skipped, mirroring _classify_entry."""
-    parts = rel.split("/")
-    if any(part in EXCLUDED_DIR_PARTS for part in parts[:-1]):
-        return True
-    name = parts[-1]
-    if name in EXCLUDED_NAMES or (not appledouble and name.startswith("._")):
-        return True
-    if exclude is not None:
-        prefix = ""
-        for part in parts[:-1]:
-            prefix += part + "/"
-            if exclude.match_file(prefix):
-                return True
-        if exclude.match_file(rel):
-            return True
-    return False
-
-
 def _survey_gcs(
     target: GcsTarget,
     appledouble: bool,
     exclude: "PathSpec | None" = None,
-) -> tuple[set[str], list[list[str]], list[GcsObject]]:
+) -> tuple[Scan, list[GcsObject]]:
     """
-    Mirror scan_tree for a GCS prefix: filter objects, collect ancestor directory
-    paths (for empty-dir suppression), and detect Unicode-equivalent names.
+    What scan_tree finds in a local tree, for a GCS prefix: its Scan - paths
+    spelled as a local one's, `prefix` empty since nothing is read by path - and
+    the objects behind `files`, in that order.
+
+    A folder is one gcloud lists, one a placeholder object stands for, or one an
+    object's name runs through. As in a local walk, a folder that is passed over
+    (EXCLUDED_DIR_PARTS, `-e`) takes everything beneath it along, and one left
+    with no listed file and no folder in it is empty, whatever it holds that is
+    skipped.
     """
-    kept = [obj for obj in target.objects if not _gcs_excluded(obj.rel, appledouble, exclude)]
-    dirs: set[str] = set()
+    entered: dict[tuple[str, ...], bool] = {}  # each folder met: would a walk enter it?
+    occupied: set[tuple[str, ...]] = set()  # the folders holding a listed file or another folder
+
+    def enters(folder: tuple[str, ...]) -> bool:
+        """Whether a walk would get into `folder`, noting it and the folders above it on the way down."""
+        for depth in range(1, len(folder) + 1):
+            here = folder[:depth]
+            if here not in entered:
+                entered[here] = here[-1] not in EXCLUDED_DIR_PARTS and not (
+                    exclude is not None and exclude.match_file("/".join(here) + "/")
+                )
+                if entered[here]:
+                    occupied.add(here[:-1])
+            if not entered[here]:
+                return False
+        return True
+
+    kept: list[GcsObject] = []
+    for obj in target.objects:
+        *folder, name = obj.rel.split("/")
+        if not enters(tuple(folder)):
+            continue
+        if (
+            name in EXCLUDED_NAMES
+            or (not appledouble and name.startswith("._"))
+            or (exclude is not None and exclude.match_file(obj.rel))
+        ):
+            continue
+        kept.append(obj)
+        occupied.add(tuple(folder))
+    for path in target.folders:
+        enters(tuple(path.split("/")))
+
     by_identity: dict[str, list[str]] = {}
     for obj in kept:
         by_identity.setdefault(_nfc(obj.rel), []).append(obj.rel)
-        segments = _nfc(obj.rel).split("/")[:-1]
-        prefix = ""
-        for seg in segments:
-            prefix = f"{prefix}{seg}{os.sep}"
-            dirs.add(prefix[:-1] + "/")
-    equivalent = [group for group in by_identity.values() if len(group) > 1]
-    return dirs, equivalent, kept
-
-
-def _list_gcs_metadata(kept: Sequence[GcsObject], ignore: bool) -> tuple[Listing, list[str], list[str]]:
-    """Build a metadata (size) listing from filtered GCS objects."""
-    rels = [_nfc(obj.rel).replace("/", os.sep) for obj in kept]
-    sizes = [obj.size for obj in kept]
-    if ignore:
-        return _flat_listing(rels, sizes)
-    out = sorted(zip(sizes, rels, strict=True), key=lambda e: e[1])
-    return out, [], []
+    folders = [folder for folder, is_entered in entered.items() if is_entered]
+    scan = Scan(
+        prefix="",
+        files=[obj.rel.replace("/", os.sep) for obj in kept],
+        sizes=[obj.size for obj in kept],
+        empty_dirs=[os.sep.join(folder) for folder in folders if folder not in occupied],
+        dirs={_nfc(os.sep.join(folder)) + "/" for folder in folders},
+        equivalent_names=[group for group in by_identity.values() if len(group) > 1],
+    )
+    return scan, kept
 
 
 def _gcs_object_crc32c(target: GcsTarget, obj: GcsObject) -> str:
@@ -411,19 +423,12 @@ def _gcs_object_crc32c(target: GcsTarget, obj: GcsObject) -> str:
     sys.exit(fail(f"{subject} has no crc32c metadata"))
 
 
-def _list_gcs_full(target: GcsTarget, kept: Sequence[GcsObject], ignore: bool) -> tuple[Listing, list[str], list[str]]:
-    """Build a full (crc32c) listing from filtered GCS objects without downloading data."""
-    digests = [_gcs_object_crc32c(target, obj) for obj in kept]
-    rels = [_nfc(obj.rel).replace("/", os.sep) for obj in kept]
-    if ignore:
-        return _flat_listing(rels, digests)
-    out = sorted(zip(digests, rels, strict=True), key=lambda e: e[1])
-    return out, [], []
-
-
-def _require_gcs_crc32c(targets: Sequence[Target], algo: str) -> None:
-    """Exit cleanly when hash comparison involves GCS with a non-crc32c algorithm."""
-    if any(isinstance(t, GcsTarget) for t in targets) and algo != "crc32c":
+def _require_gcs_crc32c(targets: Sequence[Target | str], algo: str) -> None:
+    """
+    Exit cleanly when hash comparison involves GCS with a non-crc32c algorithm.
+    A target that is not a local path is a bucket's: listed, or still its URL.
+    """
+    if any(not isinstance(t, Path) for t in targets) and algo != "crc32c":
         sys.exit(fail("GCS only supports crc32c hashes: pass -a crc32c"))
 
 
@@ -508,8 +513,21 @@ def list_full(
     markers are suppressed for any directory whose relative path appears in that
     set.
     """
-    rels = [_nfc(rel) for rel in scan.files]
     digests = _hash_all([scan.prefix + rel for rel in scan.files], scan.sizes, algo)
+    return _digest_listing(scan, digests, ignore, other_dirs)
+
+
+def _digest_listing(
+    scan: Scan,
+    digests: list[str],
+    ignore: bool,
+    other_dirs: set[str] | None,
+) -> tuple[Listing, list[str], list[str]]:
+    """
+    list_full's listing, from digests already in hand: `digests[i]` is that of
+    `scan.files[i]`, hashed here or read from a bucket's metadata.
+    """
+    rels = [_nfc(rel) for rel in scan.files]
     if ignore:
         return _flat_listing(rels, digests)
     results = [("", marker) for marker in _empty_dir_markers(scan, other_dirs)]
@@ -726,13 +744,17 @@ def render_row(group: Group, widths: Sequence[int], symbols: Sequence[str] | Non
 # ---------------------------------------------------------------------------
 # Save listings to TSV
 # ---------------------------------------------------------------------------
-def _write_listing(name: str, listing: Listing, full: bool, ignore: bool) -> None:
+def _write_listing(name: str, listing: Listing, values: str, ignore: bool) -> None:
+    """
+    Save `listing` as molist_<name>.tsv. `values` heads its first column: 'size',
+    or the name of the algorithm its digests were made with, by which
+    --mocompare tells two listings that cannot be compared from two that differ.
+    """
     out = Path.cwd() / f"molist_{name}.tsv"
-    col_header = "hash" if full else "size"
     path_header = "filename" if ignore else "filepath"
     try:
         with out.open("w", encoding="utf-8") as f:
-            f.write(f"{col_header}\t{path_header}\n")
+            f.write(f"{values}\t{path_header}\n")
             ordered = sorted(listing, key=lambda tup: _display_order(tup[1]))
             f.writelines(f"{tup[0]}\t{_nfc(str(tup[1])).replace(os.sep, '/')}\n" for tup in ordered)
         print(f"Listing saved to {out}")
@@ -797,7 +819,7 @@ def cmd_save(
             n += 1
             name = f"{base}_{n}"
         used.add(name)
-        _write_listing(name, listing, args.full, args.ignore)
+        _write_listing(name, listing, args.algorithm if args.full else "size", args.ignore)
     return 0
 
 
@@ -915,9 +937,7 @@ def _render_diff_mode(
     all_conflict: list[list[str]],
     args: argparse.Namespace,
 ) -> int:
-    """Render --diff output for a two-way comparison."""
-    if len(paths) != _TWO_WAY:
-        sys.exit(fail("--diff only supports a 2-way comparison"))
+    """Render --diff output for a two-way comparison (_validate_path_count sees to the two)."""
     for i, _p in enumerate(paths):
         _print_dupe_warnings(_label(i), all_ident[i], all_conflict[i], args.full)
     if any(all_conflict):
@@ -968,17 +988,25 @@ def _read_target(
     a target that cannot be compared ends the run before anything is hashed.
     """
     if isinstance(target, GcsTarget):
-        dirs, equivalent, kept = _survey_gcs(target, args.appledouble, exclude)
+        bucket = target
+        scan, kept = _survey_gcs(bucket, args.appledouble, exclude)
         if args.full:
-            return dirs, equivalent, lambda _other_dirs: _list_gcs_full(target, kept, args.ignore)
-        return dirs, equivalent, lambda _other_dirs: _list_gcs_metadata(kept, args.ignore)
-    scan = scan_tree(str(target), args.appledouble, exclude)
-    if args.full:
-        return (
-            scan.dirs,
-            scan.equivalent_names,
-            lambda other_dirs: list_full(scan, args.algorithm, args.ignore, other_dirs),
-        )
+            # A bucket's digests are read from its listing: nothing is hashed, or downloaded.
+            return (
+                scan.dirs,
+                scan.equivalent_names,
+                lambda other_dirs: _digest_listing(
+                    scan, [_gcs_object_crc32c(bucket, obj) for obj in kept], args.ignore, other_dirs
+                ),
+            )
+    else:
+        scan = scan_tree(str(target), args.appledouble, exclude)
+        if args.full:
+            return (
+                scan.dirs,
+                scan.equivalent_names,
+                lambda other_dirs: list_full(scan, args.algorithm, args.ignore, other_dirs),
+            )
     return scan.dirs, scan.equivalent_names, lambda other_dirs: list_metadata(scan, args.ignore, other_dirs)
 
 
@@ -1025,12 +1053,15 @@ def cmd_compare_dirs(paths: Sequence[Target], args: argparse.Namespace) -> int:
 # Hash TSV values are the lowercase hex digests _write_listing saves; the
 # empty string is the empty-dir marker (mirroring live full listings).
 _HEX_DIGITS = frozenset("0123456789abcdef")
+# How many of them a digest of each algorithm has.
+_DIGEST_LENGTH = {"crc32c": 8, "xxh64": 16, "xxh128": 32, "blake3": 64}
 
 
-def _check_molist_value(raw_val: str, is_hash: bool, lineno: int, path: Path) -> None:
-    """Exit cleanly when a TSV value column doesn't fit its header's mode."""
-    if is_hash:
-        if raw_val and not set(raw_val) <= _HEX_DIGITS:
+def _check_molist_value(raw_val: str, kind: str, lineno: int, path: Path) -> None:
+    """Exit cleanly when a TSV value column doesn't fit what its header says it holds (see _load_molist)."""
+    if kind != "size":
+        wrong_length = kind in _DIGEST_LENGTH and len(raw_val) != _DIGEST_LENGTH[kind]
+        if raw_val and (wrong_length or not set(raw_val) <= _HEX_DIGITS):
             sys.exit(fail(f"'{path}' has a malformed hash on line {lineno}: {raw_val!r}"))
     # isdecimal admits exactly the plain decimal digits int() needs -
     # rejecting fractions, superscripts, whitespace and underscores.
@@ -1039,21 +1070,29 @@ def _check_molist_value(raw_val: str, is_hash: bool, lineno: int, path: Path) ->
         sys.exit(fail(f"'{path}' has a malformed size on line {lineno}: {raw_val!r}"))
 
 
-def _load_molist(path: Path) -> tuple[Listing, bool]:
+def _load_molist(path: Path) -> tuple[Listing, str]:
     """
-    Load a molist TSV produced by --molist. Returns (listing, is_hash): a sorted
+    Load a molist TSV produced by --molist. Returns (listing, kind): a sorted
     list of (value, filepath) tuples - int sizes or str hex digests, matching
-    live listings - plus whether the TSV is a hash (--molist -f) listing. Paths
-    are NFC-normalised on load so that TSVs produced before the NFC fix (or on a
-    different OS) compare correctly against NFC-normalised live listings.
+    live listings - plus what its first column's header says the values are.
+    Paths are NFC-normalised on load so that TSVs produced before the NFC fix
+    (or on a different OS) compare correctly against NFC-normalised live
+    listings.
+
+    kind is 'size', or the algorithm of a hash (--molist -f) listing: 'xxh64',
+    'xxh128', 'blake3' or 'crc32c'. A listing saved before the header named the
+    algorithm says 'hash': its digests' length tells which it was, and where
+    they do not (it has none, or of several lengths) kind stays 'hash'.
     """
     rows: list[tuple[str, str]] = []
     try:
         with path.open(encoding="utf-8") as f:
             header = f.readline().strip().split("\t")
-            if len(header) < _TSV_COLS or header[0] not in ("hash", "size"):
-                sys.exit(fail(f"'{path}' is not a molist TSV: the first column must be 'hash' or 'size'"))
-            is_hash = header[0] == "hash"
+            kind = header[0] if header[0] in ("size", "hash") else ALGORITHM_ALIASES.get(header[0])
+            if len(header) < _TSV_COLS or kind is None:
+                sys.exit(
+                    fail(f"'{path}' is not a molist TSV: the first column must be 'size' or a hash algorithm's name")
+                )
             for lineno, raw_line in enumerate(f, start=2):
                 line = raw_line.rstrip("\n")
                 if not line:
@@ -1062,7 +1101,7 @@ def _load_molist(path: Path) -> tuple[Listing, bool]:
                 if len(parts) != _TSV_COLS:
                     sys.exit(fail(f"'{path}' has a malformed line {lineno}: {line!r}"))
                 raw_val, filepath = parts
-                _check_molist_value(raw_val, is_hash, lineno, path)
+                _check_molist_value(raw_val, kind, lineno, path)
                 rows.append((raw_val, _nfc(filepath)))
     except OSError as e:
         sys.exit(fail(unreadable_message(path, e)))
@@ -1072,9 +1111,13 @@ def _load_molist(path: Path) -> tuple[Listing, bool]:
             # A listing saved from names equivalent once normalised (see
             # scan_tree), before those were refused: its rows cannot be paired.
             sys.exit(fail(f"'{path}' lists '{later}' more than once"))
-    if is_hash:
-        return rows, True
-    return [(int(v), p) for v, p in rows], False
+    if kind == "size":
+        return [(int(v), p) for v, p in rows], kind
+    lengths = {len(value) for value, _path in rows if value}
+    if kind == "hash" and len(lengths) == 1:
+        (length,) = lengths
+        kind = next((algo for algo, digits in _DIGEST_LENGTH.items() if digits == length), kind)
+    return rows, kind
 
 
 def _tsv_dir_set(listing: Listing) -> set[str]:
@@ -1109,18 +1152,27 @@ def _suppress_shared_empty_dirs(listings: list[Listing]) -> list[Listing]:
 
 
 def cmd_mocompare(paths: list[Path], args: argparse.Namespace) -> int:
-    """Compare two or more molist TSV files using the same diff machinery."""
+    """
+    Compare two or more molist TSV files using the same diff machinery. With
+    --diff there are two of them (_validate_path_count sees to it).
+    """
     loaded = [_load_molist(p) for p in paths]
-    modes = {is_hash for _lst, is_hash in loaded}
-    if len(modes) > 1:
+    kinds = [kind for _lst, kind in loaded]
+    is_hash = kinds[0] != "size"
+    if any((kind != "size") != is_hash for kind in kinds):
         sys.exit(fail("cannot compare a hash TSV with a size TSV: recreate the listings with the same --molist mode"))
-    is_hash = modes.pop()
-    listings = _suppress_shared_empty_dirs([lst for lst, _is_hash in loaded])
+    # Digests of two algorithms never agree: every file would show as different,
+    # with nothing to say that the files are not why. A listing that does not
+    # tell its algorithm ('hash') is compared with any, as it always was.
+    algorithms = {kind for kind in kinds if kind not in ("size", "hash")}
+    if len(algorithms) > 1:
+        each = ", ".join(f"'{p}' is {kind}" for p, kind in zip(paths, kinds, strict=True) if kind != "hash")
+        same = "the same -a" + (" (crc32c if one is a bucket's)" if "crc32c" in algorithms else "")
+        sys.exit(fail(f"cannot compare TSVs hashed with different algorithms: {each} - recreate them with {same}"))
+    listings = _suppress_shared_empty_dirs([lst for lst, _kind in loaded])
     names = [p.stem for p in paths]
 
     if args.diff:
-        if len(paths) != _TWO_WAY:
-            sys.exit(fail("--diff only supports a 2-way comparison"))
         rc = render_diff(listings[0], listings[1])
         if rc == 0:
             _print_match(names, full=is_hash)
@@ -1149,21 +1201,69 @@ def _exclude_matcher(args: argparse.Namespace) -> "PathSpec | None":
     return exclude_spec(args.exclude)
 
 
-def _resolve_existing(raw_paths: Sequence[str]) -> list[Target]:
-    """Resolve each CLI target (local path or gs:// URL) and exit cleanly if missing."""
-    targets: list[Target] = []
-    for rp in raw_paths:
-        if is_gcs_url(rp):
-            try:
-                targets.append(list_gcs(rp))
-            except GcsError as exc:
-                sys.exit(fail(str(exc)))
-        else:
-            res = Path(rp).resolve()
-            if not res.exists():
-                sys.exit(fail(not_found_message(rp)))
-            targets.append(res)
+def _existing(raw: str) -> Path:
+    """The resolved path of a local CLI target; one that is not there ends the run."""
+    path = Path(raw).resolve()
+    if not path.exists():
+        sys.exit(fail(not_found_message(raw)))
+    return path
+
+
+def _check_targets(raw_paths: Sequence[str], args: argparse.Namespace) -> list[Path | str]:
+    """
+    Each target as its resolved local path or its canonical gs:// URL, once all
+    that can be told without reading one has been checked. Listing a bucket or
+    walking a tree can take minutes, so a mistake the arguments give away ends
+    the run before either.
+
+    What only a listing tells - whether a URL names a folder or a single object
+    - is left to the caller.
+    """
+    targets: list[Path | str] = []
+    for raw in raw_paths:
+        if not is_gcs_url(raw):
+            targets.append(_existing(raw))
+            continue
+        try:
+            targets.append(canonical_url(raw))
+        except GcsError as exc:
+            sys.exit(fail(str(exc)))
+    if len(set(targets)) != len(targets):
+        sys.exit(fail("all paths must be different"))
+
+    kinds = {"file" if t.is_file() else "dir" if t.is_dir() else "other" for t in targets if isinstance(t, Path)}
+    if args.molist and kinds - {"dir"}:
+        sys.exit(fail("--molist requires directory paths"))
+    if len(kinds) > 1 or "other" in kinds:
+        sys.exit(fail("all paths must be of the same type: all files or all directories"))
+    # Files are compared by hash, folders with -f.
+    if args.full or kinds == {"file"}:
+        _require_gcs_crc32c(targets, args.algorithm)
     return targets
+
+
+def _list_urls(targets: Sequence[Path | str]) -> list[Target]:
+    """
+    The targets with each gs:// URL listed: the first step that can take long,
+    so the last before comparing.
+    """
+    listed: list[Target] = []
+    for target in targets:
+        if isinstance(target, Path):
+            listed.append(target)
+            continue
+        try:
+            bucket = list_gcs(target)
+        except GcsError as exc:
+            sys.exit(fail(str(exc)))
+        if bucket.folders_unread:
+            # Its objects were listed, so every file is compared: the run goes on.
+            log_warning(
+                f"  ⚠️  the folders of '{bucket.url}' could not be listed, so its empty folders "
+                f"are not compared: {bucket.folders_unread}"
+            )
+        listed.append(bucket)
+    return listed
 
 
 def _molist_single(target: Target, args: argparse.Namespace) -> int:
@@ -1180,25 +1280,26 @@ def _molist_single(target: Target, args: argparse.Namespace) -> int:
     return cmd_save([target], [lst], [ident], [conflict], args)
 
 
-def _dispatch_mocompare(targets: Sequence[Target], args: argparse.Namespace) -> int:
+def _dispatch_mocompare(raw_paths: Sequence[str], args: argparse.Namespace) -> int:
     """Validate TSV paths and delegate to cmd_mocompare."""
-    local_paths: list[Path] = []
-    for t in targets:
-        if isinstance(t, GcsTarget):
-            sys.exit(fail("--mocompare expects local molist TSV files"))
-        if not t.is_file():
-            sys.exit(fail(f"'{t}' is not a file: --mocompare expects molist TSV paths"))
-        local_paths.append(t)
+    if any(is_gcs_url(raw) for raw in raw_paths):
+        sys.exit(fail("--mocompare expects local molist TSV files"))
+    local_paths = [_existing(raw) for raw in raw_paths]
+    for path in local_paths:
+        if not path.is_file():
+            sys.exit(fail(f"'{path}' is not a file: --mocompare expects molist TSV paths"))
     return cmd_mocompare(local_paths, args)
 
 
-def _validate_path_count(raw_paths: Sequence[str], *, molist: bool) -> None:
+def _validate_path_count(raw_paths: Sequence[str], *, molist: bool, diff: bool) -> None:
     """Exit cleanly when the number of CLI paths doesn't fit the invocation mode."""
     if len(raw_paths) == 1:
         if not molist:
             sys.exit(fail("at least two paths are required for a comparison: --molist saves a listing from one"))
     elif len(raw_paths) < _MIN_PATHS:
         sys.exit(fail("provide at least two paths to compare, or one with --molist"))
+    elif diff and len(raw_paths) != _TWO_WAY:
+        sys.exit(fail("--diff only supports a 2-way comparison"))
 
 
 def _run(argv: list[str] | None = None) -> int:
@@ -1249,21 +1350,22 @@ def _run(argv: list[str] | None = None) -> int:
         args.paths = [str(Path.cwd())]
 
     raw_paths = args.paths
-    _validate_path_count(raw_paths, molist=args.molist)
-    resolved = _resolve_existing(raw_paths)
+    _validate_path_count(raw_paths, molist=args.molist, diff=args.diff)
+
+    if args.mocompare:
+        return _dispatch_mocompare(raw_paths, args)
 
     if args.algorithm is None:
-        args.algorithm = "crc32c" if any(isinstance(t, GcsTarget) for t in resolved) else "xxh64"
+        args.algorithm = "crc32c" if any(is_gcs_url(raw) for raw in raw_paths) else "xxh64"
+
+    # In order of cost: what the arguments and the local paths tell, then the
+    # bucket listings, then (in the commands) the trees and the hashing.
+    resolved = _list_urls(_check_targets(raw_paths, args))
 
     if len(resolved) == 1:
         return _molist_single(resolved[0], args)
 
-    if args.mocompare:
-        return _dispatch_mocompare(resolved, args)
-
-    if len({t.url if isinstance(t, GcsTarget) else t for t in resolved}) != len(resolved):
-        sys.exit(fail("all paths must be different"))
-
+    # What only its listing tells of a URL: a folder, or a single object.
     are_files = [t.is_file if isinstance(t, GcsTarget) else t.is_file() for t in resolved]
     are_dirs = [(not t.is_file) if isinstance(t, GcsTarget) else t.is_dir() for t in resolved]
 

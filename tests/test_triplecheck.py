@@ -865,7 +865,7 @@ class TestLog:
         rc = run("-f", "--molist", str(src))
         assert rc == 0
         content = (chdir / f"molist_{src.name}.tsv").read_text(encoding="utf-8")
-        assert content.startswith("hash\tfilepath")
+        assert content.startswith("xxh64\tfilepath")
         assert f"{hash_one(src / 'alpha.txt', 'xxh64')}\talpha.txt" in content
 
     def test_log_ignore_mode_filename_header(self, identical_dirs, chdir):
@@ -1053,6 +1053,33 @@ class TestDiffMode:
         with pytest.raises(SystemExit) as exc:
             run("--diff", str(src), str(dest1), str(dest2))
         assert exc.value.code != 0
+
+    def test_diff_rejected_for_three_before_a_tree_is_read(self, identical_dirs_three, monkeypatch, capsys):
+        """
+        The arguments give the count away: no tree is walked, and with -f no
+        file hashed, to say so.
+        """
+        src, dest1, dest2 = identical_dirs_three
+
+        def read(*_args, **_kwargs):
+            raise AssertionError("a tree was read")
+
+        monkeypatch.setattr(triplecheck, "scan_tree", read)
+        with pytest.raises(SystemExit) as exc:
+            run("--diff", "-f", str(src), str(dest1), str(dest2))
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == "Error: --diff only supports a 2-way comparison\n"
+
+    def test_diff_rejected_for_three_files(self, tmp_path, capsys):
+        """
+        Three files as three folders: the count is checked before a path is
+        looked at.
+        """
+        files = [make_file(tmp_path / f"take{n}.mov") for n in (1, 2, 3)]
+        with pytest.raises(SystemExit) as exc:
+            run("--diff", *[str(f) for f in files])
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == "Error: --diff only supports a 2-way comparison\n"
 
     def test_diff_match_prints_success_message(self, identical_dirs, capsys):
         """On match, --diff prints the 🎉 message just like the default mode."""
@@ -3442,7 +3469,7 @@ class TestMolistCwdDefault:
         rc = run("--molist", "-f")
         assert rc == 0
         content = (chdir / f"molist_{chdir.name}.tsv").read_text(encoding="utf-8")
-        assert content.startswith("hash\tfilepath")
+        assert content.startswith("xxh64\tfilepath")
         assert f"{hash_one(f, 'xxh64')}\tfile.txt" in content
 
     def test_bare_molist_with_exclude(self, tmp_path, chdir):
@@ -3700,6 +3727,91 @@ class TestMocompare:
         rc = run("--mocompare", str(chdir / f"molist_{src.name}.tsv"), str(chdir / f"molist_{dest.name}.tsv"))
         assert rc == 0
         assert "hashes" in capsys.readouterr().out.lower()
+
+    @pytest.mark.parametrize("algo", ["xxh64", "xxh128", "blake3", "crc32c"])
+    def test_hash_tsv_is_headed_by_its_algorithm(self, identical_dirs, chdir, algo):
+        """So that two of them say, before a digest is compared, whether they can be."""
+        src, dest = identical_dirs
+        assert run("--molist", "-f", "-a", algo, str(src), str(dest)) == 0
+        tsvs = [chdir / f"molist_{d.name}.tsv" for d in (src, dest)]
+        for tsv in tsvs:
+            header, *rows = tsv.read_text(encoding="utf-8").splitlines()
+            assert header == f"{algo}\tfilepath"
+            assert f"{hash_one(src / 'alpha.txt', algo)}\talpha.txt" in rows
+        assert run("--mocompare", *[str(tsv) for tsv in tsvs]) == 0
+
+        # Flat (-i), the second column's header changes and the first does not.
+        assert run("--molist", "-f", "-i", "-a", algo, str(src)) == 0
+        assert tsvs[0].read_text(encoding="utf-8").splitlines()[0] == f"{algo}\tfilename"
+
+    def test_mocompare_refuses_tsvs_of_different_algorithms(self, identical_dirs, chdir, capsys):
+        """
+        Their digests never agree: compared, every file of two identical trees
+        showed as different, with nothing to say the files were not why.
+        """
+        src, dest = identical_dirs
+        run("--molist", "-f", "-a", "xxh64", str(src))
+        run("--molist", "-f", "-a", "blake3", str(dest))
+        one, other = (str((chdir / f"molist_{d.name}.tsv").resolve()) for d in (src, dest))
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as exc:
+            run("--mocompare", one, other)
+        assert exc.value.code == 2
+        assert capsys.readouterr().err == (
+            f"Error: cannot compare TSVs hashed with different algorithms: '{one}' is xxh64, '{other}' is blake3"
+            " - recreate them with the same -a\n"
+        )
+
+        # crc32c is what a bucket's listing holds, and the one a local listing has to be asked for.
+        run("--molist", "-f", "-a", "crc32c", str(dest))
+        with pytest.raises(SystemExit) as exc:
+            run("--mocompare", "--diff", one, other)
+        assert exc.value.code == 2
+        assert capsys.readouterr().err.endswith(
+            f"'{other}' is crc32c - recreate them with the same -a (crc32c if one is a bucket's)\n"
+        )
+
+    def test_mocompare_tells_the_algorithm_of_a_tsv_headed_hash(self, identical_dirs, chdir, capsys):
+        """
+        A listing saved before the header named the algorithm: its digests'
+        length tells which.
+        """
+        src, dest = identical_dirs
+        run("--molist", "-f", str(src))  # xxh64
+        run("--molist", "-f", "-a", "blake3", str(dest))
+        now, other = (chdir / f"molist_{d.name}.tsv" for d in (src, dest))
+        before = chdir / "saved_before.tsv"
+        before.write_text(now.read_text(encoding="utf-8").replace("xxh64\t", "hash\t", 1), encoding="utf-8")
+
+        # With one of the same algorithm it compares, whichever way that one says it...
+        assert run("--mocompare", str(before), str(now)) == 0
+        capsys.readouterr()
+        # ...and with one of another it is refused, by name.
+        with pytest.raises(SystemExit) as exc:
+            run("--mocompare", str(before), str(other))
+        assert exc.value.code == 2
+        assert f"'{before.resolve()}' is xxh64, '{other.resolve()}' is blake3" in capsys.readouterr().err
+
+    def test_mocompare_takes_a_tsv_that_does_not_tell_its_algorithm(self, chdir, capsys):
+        """
+        Headed 'hash', with nothing in it to tell by: compared with any, as it
+        always was.
+        """
+        untold = chdir / "untold.tsv"
+        untold.write_text("hash\tfilepath\n\tempty/\n", encoding="utf-8")
+        told = chdir / "told.tsv"
+        told.write_text("crc32c\tfilepath\n\tempty/\n", encoding="utf-8")
+        third = chdir / "third.tsv"
+        third.write_text("blake3\tfilepath\n\tempty/\n", encoding="utf-8")
+        assert run("--mocompare", str(untold), str(told)) == 0
+        assert "hashes" in capsys.readouterr().out.lower()
+
+        # It is left out of the telling when the others disagree.
+        with pytest.raises(SystemExit):
+            run("--mocompare", str(untold), str(told), str(third))
+        err = capsys.readouterr().err
+        assert f"'{told.resolve()}' is crc32c, '{third.resolve()}' is blake3" in err
+        assert "untold" not in err
 
     def test_mocompare_hash_tsvs_catch_same_size_corruption(self, tmp_path, chdir, capsys):
         """Same-size, different-content files: size TSVs match, hash TSVs differ."""
@@ -4282,7 +4394,7 @@ class TestWriteListingErrors:
     def test_write_listing_oserror_exits(self, tmp_path, chdir):
         """_write_listing exits cleanly when the TSV cannot be written."""
         with mock.patch("pathlib.Path.open", side_effect=OSError("disk full")), pytest.raises(SystemExit) as exc:
-            triplecheck._write_listing("test", [(3, "file.txt")], full=False, ignore=False)
+            triplecheck._write_listing("test", [(3, "file.txt")], "size", ignore=False)
         assert exc.value.code != 0
 
     def test_cmd_save_write_failure_exits(self, tmp_path, chdir):
@@ -4331,8 +4443,8 @@ class TestLoadMolistEdgeCases:
         """Blank lines interspersed in a TSV are silently ignored on load."""
         tsv = tmp_path / "molist_test.tsv"
         tsv.write_text("size\tfilepath\n3\talpha.txt\n\n5\tbeta.txt\n\n", encoding="utf-8")
-        listing, is_hash = triplecheck._load_molist(tsv)
-        assert not is_hash
+        listing, kind = triplecheck._load_molist(tsv)
+        assert kind == "size"
         assert len(listing) == 2
         paths = [e[1] for e in listing]
         assert "alpha.txt" in paths
@@ -4377,19 +4489,45 @@ class TestLoadMolistEdgeCases:
         """The -1 empty-dir marker written by --molist loads back cleanly."""
         tsv = tmp_path / "molist_test.tsv"
         tsv.write_text("size\tfilepath\n-1\tsub/\n", encoding="utf-8")
-        assert triplecheck._load_molist(tsv) == ([(-1, "sub/")], False)
+        assert triplecheck._load_molist(tsv) == ([(-1, "sub/")], "size")
 
-    def test_hash_tsv_loads_with_string_values(self, tmp_path):
-        """A hash TSV loads as (digest, path) rows and reports is_hash."""
+    @pytest.mark.parametrize(
+        ("algo", "digest"),
+        [("crc32c", "9a71bb4c"), ("xxh64", "26c7827d889f6da3"), ("xxh128", "ab" * 16), ("blake3", "cd" * 32)],
+    )
+    def test_hash_tsv_loads_with_string_values_and_its_algorithm(self, tmp_path, algo, digest):
+        """A hash TSV loads as (digest, path) rows, with the algorithm its header names."""
         tsv = tmp_path / "molist_test.tsv"
-        tsv.write_text("hash\tfilepath\nabcd1234\tfile.txt\n", encoding="utf-8")
-        assert triplecheck._load_molist(tsv) == ([("abcd1234", "file.txt")], True)
+        tsv.write_text(f"{algo}\tfilepath\n{digest}\tfile.txt\n\tsub/\n", encoding="utf-8")
+        assert triplecheck._load_molist(tsv) == ([(digest, "file.txt"), ("", "sub/")], algo)
 
-    def test_empty_dir_marker_hash_accepted(self, tmp_path):
-        """The empty-string marker in a hash TSV loads back cleanly."""
+        # One saved before the header named it says 'hash': the digests' length tells which it was.
+        tsv.write_text(f"hash\tfilepath\n{digest}\tfile.txt\n\tsub/\n", encoding="utf-8")
+        assert triplecheck._load_molist(tsv) == ([(digest, "file.txt"), ("", "sub/")], algo)
+
+    def test_hash_tsv_header_takes_the_names_dash_a_takes(self, tmp_path):
         tsv = tmp_path / "molist_test.tsv"
-        tsv.write_text("hash\tfilepath\n\tsub/\n", encoding="utf-8")
-        assert triplecheck._load_molist(tsv) == ([("", "sub/")], True)
+        tsv.write_text("xxhash64\tfilepath\n26c7827d889f6da3\tfile.txt\n", encoding="utf-8")
+        assert triplecheck._load_molist(tsv) == ([("26c7827d889f6da3", "file.txt")], "xxh64")
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            "\tsub/\n",  # no digest at all: the empty-string marker of an empty folder
+            "abcd1234\ta.txt\n26c7827d889f6da3\tb.txt\n",  # digests of two lengths
+            "abcd12\ta.txt\n",  # of no algorithm's length
+        ],
+    )
+    def test_hash_tsv_that_does_not_tell_its_algorithm(self, tmp_path, rows):
+        """
+        It loads all the same, as it always did: what it holds is 'hash', and no
+        more is known.
+        """
+        tsv = tmp_path / "molist_test.tsv"
+        tsv.write_text(f"hash\tfilepath\n{rows}", encoding="utf-8")
+        listing, kind = triplecheck._load_molist(tsv)
+        assert kind == "hash"
+        assert len(listing) == rows.count("\n")
 
     @pytest.mark.parametrize("bad", ["xyz9", "ABCD1234", "12 34", "0x12ab"])
     def test_non_hex_hashes_exit(self, tmp_path, bad, capsys):
@@ -4400,6 +4538,26 @@ class TestLoadMolistEdgeCases:
             triplecheck._load_molist(tsv)
         assert exc.value.code == 2
         assert "has a malformed hash on line 2" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(("algo", "bad"), [("crc32c", "26c7827d889f6da3"), ("xxh64", "9a71bb4c"), ("blake3", "ab")])
+    def test_hash_of_another_length_than_its_algorithm_s_exits(self, tmp_path, algo, bad, capsys):
+        """A header that names the algorithm says how long its digests are."""
+        tsv = tmp_path / "bad.tsv"
+        tsv.write_text(f"{algo}\tfilepath\n{bad}\tfile.txt\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._load_molist(tsv)
+        assert exc.value.code == 2
+        assert "has a malformed hash on line 2" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("header", ["md5\tfilepath", "HASH\tfilepath", "\tfilepath", "xxh64", ""])
+    def test_header_that_is_no_listing_s_exits(self, tmp_path, header, capsys):
+        tsv = tmp_path / "bad.tsv"
+        tsv.write_text(f"{header}\n26c7827d889f6da3\tfile.txt\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            triplecheck._load_molist(tsv)
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "is not a molist TSV: the first column must be 'size' or a hash algorithm's name" in err
 
 
 # ---------------------------------------------------------------------------
