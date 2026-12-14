@@ -11,6 +11,7 @@ import string
 import subprocess
 import sys
 import unicodedata
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -1996,7 +1997,7 @@ class TestOSErrorHandling:
     def test_unreadable_file_is_skipped_gracefully(self, identical_dirs):
         """
         A file with mode 0o000 cannot be opened for hashing but CAN be stat'd
-        on most systems (including Linux running as root in CI).  walk_tree uses
+        on most systems (including Linux running as root in CI).  The walk uses
         stat for size, so the file is visible in src but absent from dest →
         the comparison exits 1 (not a crash).  The important guarantee is that
         the tool does not raise an unhandled exception.
@@ -2438,11 +2439,11 @@ class TestEquivalentNames:
             "molist_ros\u00e9_2.tsv": "size\tfilepath\n14\tclip.mov\n",
         }
 
-    def test_survey_reports_the_names_as_the_directory_spells_them(self, twins):
+    def test_scan_reports_the_names_as_the_directory_spells_them(self, twins):
         src, _dest = twins
-        dirs, equivalent = triplecheck._survey(str(src), appledouble=False)
-        assert dirs == set()
-        assert [sorted(group) for group in equivalent] == [sorted([self.NFC, self.NFD])]
+        scan = triplecheck.scan_tree(str(src), appledouble=False)
+        assert scan.dirs == set()
+        assert [sorted(group) for group in scan.equivalent_names] == [sorted([self.NFC, self.NFD])]
 
     def test_saved_listing_naming_a_path_twice_is_refused(self, tmp_path, chdir, capsys):
         """A listing saved from such a directory by an earlier version: its rows cannot be paired."""
@@ -2708,7 +2709,8 @@ class TestDisplayOrder:
     def test_listings_stay_in_code_point_order(self, trees):
         """The merge depends on it: only the output is reordered."""
         src, _dest = trees
-        listing, _ident, _conflict = triplecheck.list_metadata(str(src), ignore=False, appledouble=False)
+        scan = triplecheck.scan_tree(str(src), appledouble=False)
+        listing, _ident, _conflict = triplecheck.list_metadata(scan, ignore=False)
         paths = [path for _size, path in listing]
         assert paths == sorted(paths)
 
@@ -3990,13 +3992,10 @@ class TestMocompareNfc:
 
 _DENIED = PermissionError(errno.EACCES, "Permission denied")
 
-_PASSES = (triplecheck.walk_tree, triplecheck.walk_tree_with_empty_dirs, triplecheck._survey)
-every_pass = pytest.mark.parametrize("walk", _PASSES, ids=lambda walk: walk.__name__.strip("_"))
 
-
-def _walk(walk, root: Path, appledouble: bool = False, exclude: list[str] | None = None) -> list:
-    """Run one of the passes over `root` to its end (two of them are generators)."""
-    return list(walk(str(root), appledouble, triplecheck.exclude_spec(exclude) if exclude else None))
+def _walk(root: Path, appledouble: bool = False, exclude: list[str] | None = None) -> triplecheck.Scan:
+    """The one walk over `root`, `exclude` being -e patterns."""
+    return triplecheck.scan_tree(str(root), appledouble, triplecheck.exclude_spec(exclude) if exclude else None)
 
 
 class _BrokenScan(_FakeScan):
@@ -4048,7 +4047,7 @@ def _scandir_with_entry(name: str, **answers):
 class TestUnreadableEndsTheRun:
     """
     A folder that cannot be read, or an entry the OS will not answer for, ends
-    the run with the OS's reason - in each of the three passes over a tree. It
+    the run with the OS's reason, in the one walk a tree is given. It
     used to be left out, which made it an empty folder: unreadable in two
     copies, it matched whatever each of them held.
 
@@ -4071,28 +4070,24 @@ class TestUnreadableEndsTheRun:
         assert exc.value.code == 2
         assert capsys.readouterr().err == f"Error: '{path}' cannot be read: {reason}\n"
 
-    @every_pass
-    def test_folder_that_cannot_be_opened(self, tree, monkeypatch, capsys, walk):
+    def test_folder_that_cannot_be_opened(self, tree, monkeypatch, capsys):
         monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree / "sub", _DENIED))
         with pytest.raises(SystemExit) as exc:
-            _walk(walk, tree)
+            _walk(tree)
         self.ended(exc, capsys, tree / "sub", "Permission denied")
 
-    @every_pass
-    def test_root_that_cannot_be_opened(self, tree, monkeypatch, capsys, walk):
+    def test_root_that_cannot_be_opened(self, tree, monkeypatch, capsys):
         monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree, _DENIED))
         with pytest.raises(SystemExit) as exc:
-            _walk(walk, tree)
+            _walk(tree)
         self.ended(exc, capsys, tree, "Permission denied")
 
-    @every_pass
-    def test_folder_whose_listing_breaks_off(self, tree, monkeypatch, capsys, walk):
+    def test_folder_whose_listing_breaks_off(self, tree, monkeypatch, capsys):
         monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree / "sub"))
         with pytest.raises(SystemExit) as exc:
-            _walk(walk, tree)
+            _walk(tree)
         self.ended(exc, capsys, tree / "sub", "Input/output error")
 
-    @every_pass
     @pytest.mark.parametrize(
         "answers",
         [
@@ -4102,42 +4097,39 @@ class TestUnreadableEndsTheRun:
         ],
         ids=["is_dir", "is_file", "stat"],
     )
-    def test_entry_the_os_will_not_answer_for(self, tree, monkeypatch, capsys, walk, answers):
+    def test_entry_the_os_will_not_answer_for(self, tree, monkeypatch, capsys, answers):
         """The last is what a file is in a folder that can be listed but not entered."""
         monkeypatch.setattr(os, "scandir", _scandir_with_entry("file.txt", **answers))
         with pytest.raises(SystemExit) as exc:
-            _walk(walk, tree)
+            _walk(tree)
         self.ended(exc, capsys, tree / "file.txt", "Permission denied")
 
-    @every_pass
     @pytest.mark.parametrize(
         ("name", "exclude"),
         [(".DS_Store", None), ("._clip.mov", None), ("notes.tmp", ["*.tmp"])],
         ids=["built-in exclusion", "AppleDouble without -X", "-e"],
     )
-    def test_file_left_out_is_never_asked_about(self, tree, monkeypatch, walk, name, exclude):
+    def test_file_left_out_is_never_asked_about(self, tree, monkeypatch, name, exclude):
         """So nothing the comparison ignores can end it."""
         make_file(tree / name)
         monkeypatch.setattr(os, "scandir", _scandir_with_entry(name, stat=_DENIED))
-        _walk(walk, tree, exclude=exclude)
+        _walk(tree, exclude=exclude)
 
-    @every_pass
-    def test_appledouble_file_is_asked_about_once_it_is_listed(self, tree, monkeypatch, capsys, walk):
+    def test_appledouble_file_is_asked_about_once_it_is_listed(self, tree, monkeypatch, capsys):
         make_file(tree / "._clip.mov")
         monkeypatch.setattr(os, "scandir", _scandir_with_entry("._clip.mov", stat=_DENIED))
         with pytest.raises(SystemExit) as exc:
-            _walk(walk, tree, appledouble=True)
+            _walk(tree, appledouble=True)
         self.ended(exc, capsys, tree / "._clip.mov", "Permission denied")
 
-    @every_pass
     @pytest.mark.parametrize(
         ("name", "exclude"), [(".Trashes", None), ("cache", ["cache/"])], ids=["built-in exclusion", "-e"]
     )
-    def test_folder_left_out_is_never_opened(self, tree, monkeypatch, walk, name, exclude):
+    def test_folder_left_out_is_never_opened(self, tree, monkeypatch, name, exclude):
         """.Trashes and its like are shut by macOS itself at the root of a volume."""
         (tree / name).mkdir()
         monkeypatch.setattr(os, "scandir", _scandir_failing_at(tree / name, _DENIED))
-        _walk(walk, tree, exclude=exclude)
+        _walk(tree, exclude=exclude)
 
 
 class TestUnreadableFoldersOnDisk:
@@ -4555,13 +4547,119 @@ class TestDiffSortedElseBranch:
 
 
 # ---------------------------------------------------------------------------
-# walk_tree - direct unit tests for internal skip branches
-# (walk_tree is only called in -i / --ignore mode; walk_tree_with_empty_dirs
-#  has identical logic but is a separate function so coverage tracks them separately)
+# One walk per tree
 # ---------------------------------------------------------------------------
 
 
-class TestWalkTreeDirectBranches:
+class TestOneWalk:
+    """
+    A tree is walked once per run. The checks ahead of a comparison (a folder
+    that cannot be read, names that are one name once normalised) and the
+    tree's listing are built from the same read.
+    """
+
+    @pytest.fixture
+    def trees(self, tmp_path):
+        """src and dest: nested folders, an empty one, one holding only what is skipped; dest has a file more."""
+        roots = []
+        for name in ("src", "dest"):
+            root = tmp_path / name
+            (root / "reel" / "clip").mkdir(parents=True)
+            (root / "empty").mkdir()
+            (root / "only junk").mkdir()
+            make_file(root / "only junk" / ".DS_Store", b"junk")
+            make_file(root / "top.txt", b"top")
+            make_file(root / "reel" / "clip" / "frame.ari", b"frame")
+            roots.append(root)
+        make_file(roots[1] / "reel" / "extra.txt", b"only in dest")
+        return roots
+
+    @pytest.fixture
+    def opened(self, monkeypatch):
+        """Counts, by folder, the times os.scandir opens it."""
+        counts: Counter[str] = Counter()
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            counts[os.path.realpath(path)] += 1
+            return real_scandir(path)
+
+        monkeypatch.setattr(os, "scandir", scandir)
+        return counts
+
+    @staticmethod
+    def once_each(*roots: Path) -> dict[str, int]:
+        """Every folder of the trees, opened once."""
+        return {os.path.realpath(folder): 1 for root in roots for folder, _dirs, _files in os.walk(root)}
+
+    @pytest.mark.parametrize(
+        "flags",
+        [[], ["-f"], ["-i"], ["-f", "-i"], ["--diff"], ["--molist"], ["--molist", "-f"]],
+        ids=lambda flags: " ".join(flags) or "sizes",
+    )
+    def test_a_run_opens_every_folder_exactly_once(self, trees, opened, chdir, flags):
+        src, dest = trees
+        expected = self.once_each(src, dest)
+        opened.clear()  # os.walk, above, opens folders too
+        assert run(*flags, str(src), str(dest)) in (0, 1)
+        assert dict(opened) == expected
+
+    def test_a_single_listing_opens_every_folder_exactly_once(self, trees, opened, chdir):
+        src, _dest = trees
+        expected = self.once_each(src)
+        opened.clear()
+        assert run("--molist", str(src)) == 0
+        assert dict(opened) == expected
+
+    def test_scan_holds_what_the_checks_and_the_listing_need(self, trees):
+        src, _dest = trees
+        scan = triplecheck.scan_tree(str(src), appledouble=False)
+        frame = os.path.join("reel", "clip", "frame.ari")
+        assert dict(zip(scan.files, scan.sizes, strict=True)) == {"top.txt": 3, frame: 5}
+        assert sorted(scan.empty_dirs) == ["empty", "only junk"]
+        assert scan.dirs == {"empty/", "only junk/", "reel/", f"reel{os.sep}clip/"}
+        assert scan.equivalent_names == []
+        assert all(os.path.isfile(scan.prefix + rel) for rel in scan.files)
+
+    def test_listing_is_built_without_opening_a_folder(self, trees, opened):
+        src, dest = trees
+        scans = [triplecheck.scan_tree(str(root), appledouble=False) for root in (src, dest)]
+        frame = os.path.join("reel", "clip", "frame.ari")
+        opened.clear()
+        alone, _ident, _conflict = triplecheck.list_metadata(scans[0], ignore=False)
+        beside, _ident, _conflict = triplecheck.list_metadata(scans[0], ignore=False, other_dirs=scans[1].dirs)
+        assert not opened
+        assert alone == [(-1, "empty/"), (-1, "only junk/"), (5, frame), (3, "top.txt")]
+        assert beside == [(5, frame), (3, "top.txt")]  # the other tree has both empty folders too
+
+    def test_files_are_hashed_by_the_names_on_disk(self, tmp_path, monkeypatch):
+        """A listing shows a name in NFC; its file is opened by the spelling its directory gives."""
+        root = tmp_path / "src"
+        (root / "rose\u0301").mkdir(parents=True)
+        make_file(root / "rose\u0301" / "rose\u0301.mov", b"data")
+        on_disk = [
+            os.path.join(str(root), folder, name) for folder in os.listdir(root) for name in os.listdir(root / folder)
+        ]
+        hashed: list[str] = []
+
+        def record(paths, sizes, _algo):
+            hashed.extend(paths)
+            assert list(sizes) == [4]
+            return ["00"]
+
+        monkeypatch.setattr(triplecheck, "_hash_all", record)
+        scan = triplecheck.scan_tree(str(root), appledouble=False)
+        listing, _ident, _conflict = triplecheck.list_full(scan, "xxh64", ignore=False)
+        assert hashed == on_disk
+        assert listing == [("00", os.path.join("ros\u00e9", "ros\u00e9.mov"))]
+
+
+# ---------------------------------------------------------------------------
+# scan_tree - direct unit tests for what the walk passes over
+# ---------------------------------------------------------------------------
+
+
+class TestScanTreeSkips:
     def test_excluded_dir_parts_skipped(self, tmp_path):
         """Directories in EXCLUDED_DIR_PARTS are not descended into."""
         root = tmp_path / "root"
@@ -4570,8 +4668,7 @@ class TestWalkTreeDirectBranches:
         forbidden = root / ".Trashes"
         forbidden.mkdir()
         make_file(forbidden / "junk.txt", b"junk")
-        entries = list(triplecheck.walk_tree(str(root), appledouble=False))
-        names = [e[0] for e in entries]
+        names = triplecheck.scan_tree(str(root), appledouble=False).files
         assert any("keep.txt" in n for n in names)
         assert not any("junk.txt" in n for n in names)
 
@@ -4598,8 +4695,7 @@ class TestWalkTreeDirectBranches:
             return cm
 
         with mock.patch("os.scandir", side_effect=patched):
-            result = list(triplecheck.walk_tree(str(root), appledouble=False))
-        names = [e[0] for e in result]
+            names = triplecheck.scan_tree(str(root), appledouble=False).files
         assert any("real.txt" in n for n in names)
         assert not any("mypipe" in n for n in names)
 
@@ -4609,8 +4705,7 @@ class TestWalkTreeDirectBranches:
         root.mkdir()
         make_file(root / "file.txt", b"data")
         make_file(root / ".DS_Store", b"mac junk")
-        entries = list(triplecheck.walk_tree(str(root), appledouble=False))
-        names = [e[0] for e in entries]
+        names = triplecheck.scan_tree(str(root), appledouble=False).files
         assert any("file.txt" in n for n in names)
         assert not any(".DS_Store" in n for n in names)
 
@@ -4620,8 +4715,8 @@ class TestWalkTreeDirectBranches:
         root.mkdir()
         make_file(root / "file.txt", b"data")
         make_file(root / "._file.txt", b"mac metadata")
-        without = [e[0] for e in triplecheck.walk_tree(str(root), appledouble=False)]
-        with_ = [e[0] for e in triplecheck.walk_tree(str(root), appledouble=True)]
+        without = triplecheck.scan_tree(str(root), appledouble=False).files
+        with_ = triplecheck.scan_tree(str(root), appledouble=True).files
         assert not any("._file.txt" in n for n in without)
         assert any("._file.txt" in n for n in with_)
 
@@ -4632,5 +4727,6 @@ class TestWalkTreeDirectBranches:
         root.mkdir()
         (root / "sub").mkdir()
         make_file(root / "sub" / "file.txt", b"data")
-        entries = list(triplecheck.walk_tree(str(root) + os.sep, appledouble=False))
-        assert [e[0] for e in entries] == [f"sub{os.sep}file.txt"]
+        scan = triplecheck.scan_tree(str(root) + os.sep, appledouble=False)
+        assert scan.files == [f"sub{os.sep}file.txt"]
+        assert scan.prefix + scan.files[0] == str(root / "sub" / "file.txt")

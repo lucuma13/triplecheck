@@ -95,7 +95,7 @@ lint.select = [
   "W",    # pycodestyle warnings
 ]
 lint.ignore = [
-  "C901", # complexity: walk_tree and cmd_compare_dirs are intentionally dense
+  "C901", # complexity: _run is intentionally dense
 ]
 lint.per-file-ignores."tests/*.py" = [
   "ANN",     # annotations on tests add noise without value

@@ -50,7 +50,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeVar, cast, overload
 
 import blake3
 import fastcrc
@@ -220,15 +220,6 @@ def _hash_all(paths: Sequence[str], sizes: Sequence[int], algo: str) -> list[str
 # ---------------------------------------------------------------------------
 # Walking a directory tree
 # ---------------------------------------------------------------------------
-def _rel_start(root: str) -> int:
-    """
-    Index where paths relative to `root` begin inside a full entry path.
-    Resolved roots normally carry no trailing separator, but the filesystem root
-    itself does ('/', 'C:\\') - strip it so the slice stays correct.
-    """
-    return len(root.rstrip(os.sep)) + 1
-
-
 def _scandir(current: str) -> list[os.DirEntry[str]]:
     """
     The directory's entries. One that cannot be read ends the run, as a file
@@ -248,12 +239,6 @@ def _is_included_dir(entry: os.DirEntry[str]) -> bool:
         return entry.is_dir(follow_symlinks=False) and entry.name not in EXCLUDED_DIR_PARTS
     except OSError as e:
         sys.exit(fail(unreadable_message(entry.path, e)))
-
-
-def _posix_rel(path: str, root_len: int) -> str:
-    """`path` relative to the walked root, with forward slashes - what a gitignore pattern matches."""
-    rel = path[root_len:]
-    return rel if os.sep == "/" else rel.replace(os.sep, "/")
 
 
 def _classify_entry(
@@ -290,52 +275,78 @@ def _classify_entry(
         sys.exit(fail(unreadable_message(entry.path, e)))
 
 
-def walk_tree(
-    root: str,
-    appledouble: bool,
-    exclude: "PathSpec | None" = None,
-) -> Iterator[tuple[str, int, str]]:
+class Scan(NamedTuple):
     """
-    Yields (relative_path, size_in_bytes, full_path) for every regular file.
-    Entries `exclude` matches (gitignore syntax, see exclude_spec) are skipped.
+    What the walk of a tree found: the answers the checks ahead of a comparison
+    ask for, and what the tree's listing is then built from.
+
+    Paths are relative to the root and spelled as the directories spell them, so
+    `prefix` in front of one is the path on disk.
     """
-    root_len = _rel_start(root)
+
+    prefix: str
+    files: list[str]
+    sizes: list[int]
+    empty_dirs: list[str]
+    dirs: set[str]
+    equivalent_names: list[list[str]]
+
+
+def scan_tree(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -> Scan:
+    """
+    Walk `root` once, ahead of any listing or hashing: each directory is read
+    and each file asked its size a single time, for the checks and the listing
+    alike. Entries `exclude` matches (gitignore syntax, see exclude_spec) are
+    passed over, as is whatever _classify_entry skips.
+
+    dirs: the relative path (with trailing '/') of every non-excluded
+    subdirectory, used to suppress empty-dir markers that exist in at least one
+    other tree.
+
+    equivalent_names: every group of listed siblings whose names are one name
+    once normalised - "rosé.txt" stored composed and decomposed side by side, as
+    a normalisation-sensitive filesystem (exFAT, ext4, NTFS) allows, or one name
+    a damaged directory lists twice. Each is given as its relative path exactly
+    as the directory spells it. Both members become the same listing path, so
+    which is compared with which would fall to the order the directory happens
+    to be read in; callers refuse to go on.
+
+    It is also where a folder that cannot be read ends the run, before anything
+    is listed, hashed or saved.
+    """
+    # The root as os.scandir joins names to it: with one trailing separator,
+    # which a resolved root lacks and the filesystem root ('/', 'C:\\') has.
+    prefix = os.path.join(root, "")
+    root_len = len(prefix)
+    files: list[str] = []
+    sizes: list[int] = []
+    empty_dirs: list[str] = []
+    dirs: set[str] = set()
+    equivalent_names: list[list[str]] = []
     stack = [root]
     while stack:
         current = stack.pop()
+        files_before = len(files)
+        subdirs: list[str] = []
+        by_identity: dict[str, list[str]] = {}
         for entry in _scandir(current):
-            kind = _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude)
+            rel = entry.path[root_len:]
+            # A gitignore pattern matches the posix form.
+            kind = _classify_entry(entry, rel if os.sep == "/" else rel.replace(os.sep, "/"), appledouble, exclude)
+            if kind is None:
+                continue
+            by_identity.setdefault(_nfc(entry.name), []).append(rel)
             if kind == "dir":
-                stack.append(entry.path)
-            elif kind is not None:
-                yield _nfc(entry.path[root_len:]), kind, entry.path
-
-
-def walk_tree_with_empty_dirs(
-    root: str,
-    appledouble: bool,
-    exclude: "PathSpec | None" = None,
-) -> Iterator[tuple[str, int, str]]:
-    """
-    Like walk_tree, but also yields (relative_path + '/', -1, full_path)
-    for empty directories. Entries `exclude` matches are skipped.
-    """
-    root_len = _rel_start(root)
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        eligible_children = False
-        subdirs = []
-        for entry in _scandir(current):
-            kind = _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude)
-            if kind == "dir":
+                dirs.add(_nfc(rel) + "/")
                 subdirs.append(entry.path)
-            elif kind is not None:
-                eligible_children = True
-                yield _nfc(entry.path[root_len:]), kind, entry.path
-        if current != root and not eligible_children and not subdirs:
-            yield _nfc(current[root_len:]) + "/", -1, current
+            else:
+                files.append(rel)
+                sizes.append(kind)
+        if current != root and len(files) == files_before and not subdirs:
+            empty_dirs.append(current[root_len:])
+        equivalent_names.extend(same for same in by_identity.values() if len(same) > 1)
         stack.extend(subdirs)
+    return Scan(prefix, files, sizes, empty_dirs, dirs, equivalent_names)
 
 
 def _gcs_excluded(rel: str, appledouble: bool, exclude: "PathSpec | None") -> bool:
@@ -363,7 +374,7 @@ def _survey_gcs(
     exclude: "PathSpec | None" = None,
 ) -> tuple[set[str], list[list[str]], list[GcsObject]]:
     """
-    Mirror _survey for a GCS prefix: filter objects, collect ancestor directory
+    Mirror scan_tree for a GCS prefix: filter objects, collect ancestor directory
     paths (for empty-dir suppression), and detect Unicode-equivalent names.
     """
     kept = [obj for obj in target.objects if not _gcs_excluded(obj.rel, appledouble, exclude)]
@@ -417,47 +428,6 @@ def _require_gcs_crc32c(targets: Sequence[Target], algo: str) -> None:
 # ---------------------------------------------------------------------------
 # Building sorted listings of a directory
 # ---------------------------------------------------------------------------
-def _survey(root: str, appledouble: bool, exclude: "PathSpec | None" = None) -> tuple[set[str], list[list[str]]]:
-    """
-    One pass over the directories under `root`, ahead of any listing or hashing.
-    Returns (dirs, equivalent_names).
-
-    dirs: the relative path (with trailing '/') of every non-excluded
-    subdirectory, used to suppress empty-dir markers that exist in at least one
-    other tree.
-
-    equivalent_names: every group of listed siblings whose names are one name
-    once normalised - "rosé.txt" stored composed and decomposed side by side, as
-    a normalisation-sensitive filesystem (exFAT, ext4, NTFS) allows, or one name
-    a damaged directory lists twice. Each is given as its relative path exactly
-    as the directory spells it. Both members become the same listing path, so
-    which is compared with which would fall to the order the directory happens
-    to be read in; callers refuse to go on.
-
-    Being the first pass, it is also where a folder that cannot be read ends the
-    run, before anything is listed, hashed or saved.
-    """
-    root_len = _rel_start(root)
-    dirs: set[str] = set()
-    equivalent_names: list[list[str]] = []
-    stack = [root]
-    while stack:
-        current = stack.pop()
-        by_identity: dict[str, list[os.DirEntry[str]]] = {}
-        for entry in _scandir(current):
-            by_identity.setdefault(_nfc(entry.name), []).append(entry)
-            if _classify_entry(entry, _posix_rel(entry.path, root_len), appledouble, exclude) == "dir":
-                dirs.add(_nfc(entry.path[root_len:]) + "/")
-                stack.append(entry.path)
-        for same in by_identity.values():
-            if len(same) > 1:
-                rels = [(e, _posix_rel(e.path, root_len)) for e in same]
-                listed = [e for e, rel in rels if _classify_entry(e, rel, appledouble, exclude) is not None]
-                if len(listed) > 1:
-                    equivalent_names.append([e.path[root_len:] for e in listed])
-    return dirs, equivalent_names
-
-
 def _detect_duplicates(seen: Mapping[str, list[V]]) -> tuple[list[str], list[str]]:
     identical_dupes: list[str] = []
     conflicting_dupes: list[str] = []
@@ -498,38 +468,36 @@ def _flat_listing(
     return sorted(result, key=lambda e: e[1]), identical_dupes, conflicting_dupes
 
 
-def list_metadata(
-    root: str,
-    ignore: bool,
-    appledouble: bool,
-    exclude: "PathSpec | None" = None,
-    other_dirs: set[str] | None = None,
-) -> tuple[Listing, list[str], list[str]]:
+def _empty_dir_markers(scan: Scan, other_dirs: set[str] | None) -> list[str]:
+    """
+    The listing paths (NFC, trailing '/') of the scan's empty folders, less
+    those in `other_dirs`: a folder another tree has too is no difference for
+    being empty here.
+    """
+    suppress = other_dirs or set()
+    markers = (_nfc(rel) + "/" for rel in scan.empty_dirs)
+    return [marker for marker in markers if marker not in suppress]
+
+
+def list_metadata(scan: Scan, ignore: bool, other_dirs: set[str] | None = None) -> tuple[Listing, list[str], list[str]]:
     """
     Returns (listing, identical_dupes, conflicting_dupes). listing: sorted list
     of (size, path_or_name) tuples. If `other_dirs` is given, empty-dir markers
     are suppressed for any directory whose relative path appears in that set.
     """
+    rels = [_nfc(rel) for rel in scan.files]
     if ignore:
-        items = list(walk_tree(root, appledouble, exclude))
-        return _flat_listing([rel for rel, _size, _full in items], [size for _rel, size, _full in items])
-
-    suppress = other_dirs or set()
-    out = [
-        (size, rel)
-        for rel, size, _full in walk_tree_with_empty_dirs(root, appledouble, exclude)
-        if size != -1 or rel not in suppress
-    ]
+        return _flat_listing(rels, scan.sizes)
+    out = list(zip(scan.sizes, rels, strict=True))
+    out += [(-1, marker) for marker in _empty_dir_markers(scan, other_dirs)]
     out.sort(key=lambda e: e[1])
     return out, [], []
 
 
-def list_full(  # noqa: PLR0913, PLR0917
-    root: str,
+def list_full(
+    scan: Scan,
     algo: str,
-    appledouble: bool,
     ignore: bool,
-    exclude: "PathSpec | None" = None,
     other_dirs: set[str] | None = None,
 ) -> tuple[Listing, list[str], list[str]]:
     """
@@ -538,21 +506,12 @@ def list_full(  # noqa: PLR0913, PLR0917
     markers are suppressed for any directory whose relative path appears in that
     set.
     """
+    rels = [_nfc(rel) for rel in scan.files]
+    digests = _hash_all([scan.prefix + rel for rel in scan.files], scan.sizes, algo)
     if ignore:
-        items = list(walk_tree(root, appledouble, exclude))
-        digests = _hash_all([full for _rel, _size, full in items], [size for _rel, size, _full in items], algo)
-        return _flat_listing([rel for rel, _size, _full in items], digests)
-
-    suppress = other_dirs or set()
-    items = [
-        (rel, size, full)
-        for rel, size, full in walk_tree_with_empty_dirs(root, appledouble, exclude)
-        if size != -1 or rel not in suppress
-    ]
-    files = [(rel, full) for rel, size, full in items if size != -1]
-    digests = _hash_all([full for _rel, full in files], [size for _rel, size, _full in items if size != -1], algo)
-    results: list[tuple[str, str]] = [("", rel) for rel, size, _full in items if size == -1]
-    results += [(digest, rel) for digest, (rel, _full) in zip(digests, files, strict=True)]
+        return _flat_listing(rels, digests)
+    results = [("", marker) for marker in _empty_dir_markers(scan, other_dirs)]
+    results += zip(digests, rels, strict=True)
     results.sort(key=lambda e: e[1])
     return results, [], []
 
@@ -860,7 +819,7 @@ def _print_dupe_warnings(
 
 def _refuse_equivalent_names(found: Sequence[tuple[str, list[list[str]]]], verdict: str) -> bool:
     """
-    Report the names _survey found to be one name once normalised, each with
+    Report the names scan_tree found to be one name once normalised, each with
     its bytes (the forms look identical on screen), under the label of the
     tree they are in. Returns True when there were any: the caller stops.
     """
@@ -994,21 +953,31 @@ def _render_table_mode(
     return 1
 
 
-def _list_target(
+def _read_target(
     target: Target,
     args: argparse.Namespace,
     exclude: "PathSpec | None",
-    *,
-    other_dirs: set[str] | None = None,
-    gcs_kept: Sequence[GcsObject] | None = None,
-) -> tuple[Listing, list[str], list[str]]:
-    """Build (listing, identical_dupes, conflicting_dupes) for one directory target."""
+) -> tuple[set[str], list[list[str]], Callable[[set[str] | None], tuple[Listing, list[str], list[str]]]]:
+    """
+    Read one directory target, once. Returns (dirs, equivalent_names, listing):
+    the first two as scan_tree gives them, and `listing(other_dirs)`, which
+    builds (listing, identical_dupes, conflicting_dupes) from what was read -
+    hashing, with -f. Callers read every target before they build a listing, so
+    a target that cannot be compared ends the run before anything is hashed.
+    """
     if isinstance(target, GcsTarget):
-        kept = gcs_kept if gcs_kept is not None else target.objects
-        return _list_gcs_full(target, kept, args.ignore) if args.full else _list_gcs_metadata(kept, args.ignore)
+        dirs, equivalent, kept = _survey_gcs(target, args.appledouble, exclude)
+        if args.full:
+            return dirs, equivalent, lambda _other_dirs: _list_gcs_full(target, kept, args.ignore)
+        return dirs, equivalent, lambda _other_dirs: _list_gcs_metadata(kept, args.ignore)
+    scan = scan_tree(str(target), args.appledouble, exclude)
     if args.full:
-        return list_full(str(target), args.algorithm, args.appledouble, args.ignore, exclude, other_dirs)
-    return list_metadata(str(target), args.ignore, args.appledouble, exclude, other_dirs)
+        return (
+            scan.dirs,
+            scan.equivalent_names,
+            lambda other_dirs: list_full(scan, args.algorithm, args.ignore, other_dirs),
+        )
+    return scan.dirs, scan.equivalent_names, lambda other_dirs: list_metadata(scan, args.ignore, other_dirs)
 
 
 def cmd_compare_dirs(paths: Sequence[Target], args: argparse.Namespace) -> int:
@@ -1017,22 +986,14 @@ def cmd_compare_dirs(paths: Sequence[Target], args: argparse.Namespace) -> int:
         _require_gcs_crc32c(paths, args.algorithm)
     exclude = _exclude_matcher(args)
 
-    # Pre-compute dir sets for each root so each listing can suppress
+    # Every tree is read before any listing is built: each listing suppresses
     # empty-dir markers for directories that exist in any other tree.
-    dir_sets: list[set[str]] = []
-    equivalents: list[list[list[str]]] = []
-    gcs_kept: dict[int, list[GcsObject]] = {}
-    for i, p in enumerate(paths):
-        if isinstance(p, GcsTarget):
-            dirs, eq, kept = _survey_gcs(p, args.appledouble, exclude)
-            gcs_kept[i] = kept
-        else:
-            dirs, eq = _survey(str(p), args.appledouble, exclude)
-        dir_sets.append(dirs)
-        equivalents.append(eq)
+    reads = [_read_target(p, args, exclude) for p in paths]
+    dir_sets = [dirs for dirs, _equivalent, _listing in reads]
 
     labels = [p.name for p in paths] if args.molist else [_label(i) for i in range(len(paths))]
     verdict = "No listings saved" if args.molist else "Comparison not run"
+    equivalents = [equivalent for _dirs, equivalent, _listing in reads]
     if _refuse_equivalent_names(list(zip(labels, equivalents, strict=True)), verdict):
         return 2
 
@@ -1040,9 +1001,9 @@ def cmd_compare_dirs(paths: Sequence[Target], args: argparse.Namespace) -> int:
     all_ident: list[list[str]] = []
     all_conflict: list[list[str]] = []
 
-    for i, p in enumerate(paths):
+    for i, (_dirs, _equivalent, listing) in enumerate(reads):
         other_dirs = set().union(*(dir_sets[j] for j in range(len(paths)) if j != i))
-        lst, ident, conflict = _list_target(p, args, exclude, other_dirs=other_dirs, gcs_kept=gcs_kept.get(i))
+        lst, ident, conflict = listing(other_dirs)
         listings.append(lst)
         all_ident.append(ident)
         all_conflict.append(conflict)
@@ -1107,7 +1068,7 @@ def _load_molist(path: Path) -> tuple[Listing, bool]:
     for (_value, earlier), (_value2, later) in itertools.pairwise(rows):
         if earlier == later:
             # A listing saved from names equivalent once normalised (see
-            # _survey), before those were refused: its rows cannot be paired.
+            # scan_tree), before those were refused: its rows cannot be paired.
             sys.exit(fail(f"'{path}' lists '{later}' more than once"))
     if is_hash:
         return rows, True
@@ -1210,15 +1171,10 @@ def _molist_single(target: Target, args: argparse.Namespace) -> int:
         sys.exit(fail("--molist requires directory paths"))
     if args.full:
         _require_gcs_crc32c([target], args.algorithm)
-    exclude = _exclude_matcher(args)
-    if isinstance(target, GcsTarget):
-        _dirs, equivalent, kept = _survey_gcs(target, args.appledouble, exclude)
-    else:
-        _dirs, equivalent = _survey(str(target), args.appledouble, exclude)
-        kept = None
+    _dirs, equivalent, listing = _read_target(target, args, _exclude_matcher(args))
     if _refuse_equivalent_names([(target.name, equivalent)], "No listings saved"):
         return 2
-    lst, ident, conflict = _list_target(target, args, exclude, gcs_kept=kept)
+    lst, ident, conflict = listing(None)
     return cmd_save([target], [lst], [ident], [conflict], args)
 
 
