@@ -783,20 +783,30 @@ def _names_not_utf8(listing: Listing) -> list[str]:
     return found
 
 
-def _refuse_names_not_utf8(found: Sequence[tuple[str, list[str]]]) -> bool:
+def _names_with_line_breaks(listing: Listing) -> list[str]:
     """
-    Report the names a listing cannot hold (see _names_not_utf8), each as its
-    bytes, under the label of the tree it is in. Returns True when there were
-    any: the caller saves nothing.
+    The paths of `listing` that a listing file cannot hold on one row: a line
+    feed, or a carriage return before the path's last character, ends the row
+    where the file is read back. (A carriage return that ends a name - macOS's
+    'Icon\\r' - is read as part of the row's ending, as it always was.)
+    """
+    return [path for _value, path in listing if "\n" in path or "\r" in path[:-1]]
+
+
+def _refuse_names(found: Sequence[tuple[str, list[str]]], problem: Callable[[str], str], why: str) -> bool:
+    """
+    Report the names a listing cannot hold (see _names_not_utf8 and
+    _names_with_line_breaks), each as `problem` words it, under the label of the
+    tree it is in. Returns True when there were any: the caller saves nothing,
+    and `why` says what a listing is that keeps them out.
     """
     for label, names in found:
         for name in names:
-            log_warning(f"  ⚠️  a name in {label} is not valid UTF-8: {os.fsencode(name)!r}")
+            log_warning(f"  ⚠️  a name in {label} {problem(name)}")
     if not any(names for _label, names in found):
         return False
     print(
-        "\n🛑 No listings saved: a listing is UTF-8 text and cannot hold these names. "
-        "Rename them, or exclude them with -e.\n"
+        f"\n🛑 No listings saved: a listing {why} and cannot hold these names. Rename them, or exclude them with -e.\n"
     )
     return True
 
@@ -813,8 +823,12 @@ def cmd_save(
     if any(all_conflict):
         print("\n🛑 No listings saved: conflicting duplicates would be missing from them (see warnings above).\n")
         return 2
-    not_utf8 = [(path.name, _names_not_utf8(listing)) for path, listing in zip(paths, listings, strict=True)]
-    if _refuse_names_not_utf8(not_utf8):
+    trees = list(zip(paths, listings, strict=True))
+    not_utf8 = [(path.name, _names_not_utf8(listing)) for path, listing in trees]
+    if _refuse_names(not_utf8, lambda name: f"is not valid UTF-8: {os.fsencode(name)!r}", "is UTF-8 text"):
+        return 2
+    line_breaks = [(path.name, _names_with_line_breaks(listing)) for path, listing in trees]
+    if _refuse_names(line_breaks, lambda name: f"has a line break in it: {name!r}", "holds one name per line"):
         return 2
     used: set[str] = set()
     for path, listing in zip(paths, listings, strict=True):

@@ -2627,6 +2627,69 @@ class TestNamesThatAreNotText:
 
 
 # ---------------------------------------------------------------------------
+# Names with a line break in them
+# ---------------------------------------------------------------------------
+
+
+class TestNamesWithLineBreaks:
+    """
+    A listing file holds one name per row, and a line feed or a carriage return
+    in a name ends the row where the file is read back: saved, such a listing
+    could not be compared. It is refused when it is made, as one of a name that
+    is not text is.
+
+    Windows takes no such name, so the entries are simulated, and the last test
+    uses a real one where the filesystem takes it.
+    """
+
+    BROKEN = ("line1\nline2.txt", "mid\rdle.txt", "both\r\n.txt", "\nfirst.txt", "last.txt\n")
+
+    @pytest.mark.parametrize("name", BROKEN)
+    def test_listing_is_refused(self, volume, tmp_path, chdir, capsys, name):
+        src = volume(tmp_path / "src", (name, 4), ("ok.txt", 2))
+        assert run("--molist", str(src)) == 2
+        out, err = capsys.readouterr()
+        assert f"a name in src has a line break in it: {name!r}" in err
+        assert "No listings saved: a listing holds one name per line and cannot hold these names." in out
+        assert list(chdir.iterdir()) == []
+
+    def test_no_listing_is_saved_for_the_other_trees_either(self, volume, tmp_path, chdir):
+        src = volume(tmp_path / "src", ("line1\nline2.txt", 4))
+        fine = tmp_path / "fine"
+        fine.mkdir()
+        make_file(fine / "ok.txt", b"ok")
+        assert run("--molist", "-i", str(fine), str(src)) == 2
+        assert list(chdir.iterdir()) == []
+
+    def test_listing_is_saved_once_the_name_is_excluded(self, volume, tmp_path, chdir):
+        src = volume(tmp_path / "src", ("line1\nline2.txt", 4), ("ok.txt", 2))
+        assert run("--molist", "-e", "line1*", str(src)) == 0
+        assert (chdir / "molist_src.tsv").read_text(encoding="utf-8") == "size\tfilepath\n2\tok.txt\n"
+
+    def test_the_trees_compare_all_the_same(self, volume, tmp_path):
+        src = volume(tmp_path / "src", ("line1\nline2.txt", 4))
+        dest = volume(tmp_path / "dest", ("line1\nline2.txt", 4))
+        assert run(str(src), str(dest)) == 0
+
+    def test_carriage_return_that_ends_a_name_is_listed_as_it_was(self, volume, tmp_path, chdir):
+        """macOS keeps a folder's custom icon in a file named 'Icon\\r': read back, the row ends there."""
+        src = volume(tmp_path / "src", ("Icon\r", 0), ("ok.txt", 2))
+        assert run("--molist", str(src)) == 0
+        assert triplecheck._load_molist(chdir / "molist_src.tsv") == ([(0, "Icon"), (2, "ok.txt")], "size", False)
+
+    def test_real_name_is_refused(self, tmp_path, chdir, capsys):
+        src = tmp_path / "src"
+        src.mkdir()
+        try:
+            make_file(src / "line1\nline2.txt", b"data")
+        except OSError:
+            pytest.skip("this filesystem takes no name with a line feed in it")
+        assert run("--molist", "-f", str(src)) == 2
+        assert "a name in src has a line break in it: 'line1\\nline2.txt'" in capsys.readouterr().err
+        assert list(chdir.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
 # The entry point
 # ---------------------------------------------------------------------------
 
